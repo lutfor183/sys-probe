@@ -87,7 +87,6 @@ PAPERS = [
             ("weekly-weekend", ["WEEKEND"], True),
             ("weekly-literature", ["LITERATURE"], True),
             ("weekly-geopolitical", ["GEOPOLITICAL"], True),
-            ("weekly-infocus", ["INFOCUS"], True),
             ("weekly-law", ["LAW"], True),
             ("weekly-nextstep", ["NEXTSTEP"], True),
             ("weekly-unheard", ["UNHEARD"], True),
@@ -123,10 +122,20 @@ PAPERS = [
             ("back", ["শেষ পাতা", "Back Page", "Back"], False),
         ],
     },
+    {   # UNVERIFIED feed: opt-in from the bot until a real run proves it.
+        "id": "samakal", "label": "Samakal", "kind": "popup", "slug": "samakal",
+        "slots": [
+            ("front", ["প্রথম পাতা", "প্রথম পৃষ্ঠা", "Front Page", "First Page"], False),
+            ("editorial", ["সম্পাদকীয়", "Editorial"], False),
+            ("opinion", ["মতামত", "মুক্তমঞ্চ", "Opinion"], False),
+            ("international", ["আন্তর্জাতিক", "বিশ্ব", "International", "World"], False),
+            ("back", ["শেষ পাতা", "শেষ পৃষ্ঠা", "Back Page", "Last Page"], False),
+        ],
+    },
 ]
 PAPER_BY_ID = {p["id"]: p for p in PAPERS}
 # What existing subscribers already receive; unchanged until /papers.
-DEFAULT_PREFS = ["prothomalo", "dailystar", "dailystar-business"]
+DEFAULT_PREFS = ["prothomalo", "dailystar", "dailystar-business", "tbs"]
 CORE_SLOTS = {"editorial", "opinion", "thoughts"}
 
 
@@ -258,7 +267,8 @@ def pick(pages, candidates, edition, used=()):
                 rank = 3
             elif t.startswith(n):
                 rank = 2
-            elif n in t:
+            elif (re.search(r"(?<![a-z])%s(?![a-z])" % re.escape(n), t, re.I)
+                  if n.isascii() else n in t):
                 rank = 1
             else:
                 continue
@@ -517,18 +527,40 @@ def build_pdf(items, path, target_w=595.0, title="E-papers"):
     c = canvas.Canvas(path)
     c.setTitle(title)
     c.setAuthor("sys-probe e-paper")
+
+    def name(it):  # ASCII: the built-in PDF font has no Bangla
+        return f"{it['cfg']['label']} - {it['slot'].replace('weekly-', '').title()}"
+
+    # Clickable index first.
+    W, H, FOOT = target_w, 842.0, 24.0
+    c.setPageSize((W, H))
+    c.bookmarkPage("index")
+    c.addOutlineEntry("Index", "index", level=0)
+    c.setFont("Helvetica-Bold", 20)
+    c.drawString(40, H - 50, title)
+    step = min(28.0, (H - 120) / max(1, len(items)))
+    c.setFont("Helvetica", min(14.0, step * 0.6))
+    for k, it in enumerate(items):
+        y = H - 90 - k * step
+        c.drawString(40, y, f"{k + 1}.  {name(it)}")
+        c.linkRect("", "p%d" % it["n"], (36, y - 5, W - 36, y + step - 7), thickness=0)
+    c.showPage()
     for it in items:
         w, h = it["size"]
         s = target_w / float(w)
-        c.setPageSize((w * s, h * s))
+        # A strip under the scan holds the back link, so nothing overlaps.
+        c.setPageSize((w * s, h * s + FOOT))
         blob = it.get("enc") or it["blob"]
-        c.drawImage(ImageReader(io.BytesIO(blob)), 0, 0, w * s, h * s)
+        c.drawImage(ImageReader(io.BytesIO(blob)), 0, FOOT, w * s, h * s)
         for x0, y0, x1, y1, url in it["links"]:
-            c.linkURL(url, (x0 * s, (h - y1) * s, x1 * s, (h - y0) * s),
+            c.linkURL(url, (x0 * s, (h - y1) * s + FOOT, x1 * s, (h - y0) * s + FOOT),
                       relative=0, thickness=0)
+        c.setFont("Helvetica-Bold", 11)
+        c.drawString(10, 8, "< Index")
+        c.linkRect("", "index", (4, 2, 80, FOOT - 2), thickness=0)
         key = "p%d" % it["n"]
         c.bookmarkPage(key)
-        c.addOutlineEntry(it["label"], key, level=0)
+        c.addOutlineEntry(name(it), key, level=0)
         c.showPage()
     c.save()
 
@@ -691,6 +723,10 @@ def build_for(paper_ids, date_str, retries=1, wait=180):
            + ", ".join(f"{k} x{v}" for k, v in counts.items()))
     if missing:
         cap += "\nMissing: " + ", ".join(missing)
+    partial = [f"{it['cfg']['label']}/{it['slot']} {len(it['links'])}/{it['rects']}"
+               for it in built if it["links"] and len(it["links"]) < it["rects"]]
+    if partial:
+        cap += "\nSome links unresolved: " + ", ".join(partial)
     if nolink:
         cap += "\nNo links on: " + ", ".join(nolink)
     return {"blob": blob, "filename": filename, "caption": cap,
@@ -783,6 +819,11 @@ def run(date_str=None, chat=None, force=False, retries=1, wait=180,
                 "sub": True,
                 "joined": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
             u["sub"] = True
+
+    # The study group always gets the daily PDF.
+    if db is not None and EPAPER_CHAT:
+        g = db["users"].setdefault(str(EPAPER_CHAT), {"sub": True})
+        g.setdefault("id", str(EPAPER_CHAT))
 
     batch = int(os.environ.get("EPAPER_MAX_SEND", "15") or 15)
     gap = float(os.environ.get("EPAPER_SEND_GAP", "2.5"))

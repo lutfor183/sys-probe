@@ -270,6 +270,54 @@ def _user_line(cid, u, ctx):
     return f"{cid} {name} [{state}] papers:{len(user_prefs(u, ctx))}"
 
 
+DETAILS = {
+    "epaper": "/epaper\nBuild today's PDF from your chosen papers. One build per 10 min.",
+    "get": "/get <paper> [DD/MM/YYYY]\nOne paper only. Example: /get tbs 15/12/2026",
+    "papers": "/papers\nTap a paper to add or remove it. Applies from the next PDF.",
+    "subscribe": "/subscribe\nReceive the PDF daily at 06:00 Dhaka.",
+    "unsubscribe": "/unsubscribe\nStop the daily PDF.",
+    "status": "/status\nWhen the last PDF went out, and available papers.",
+    "stats": "/stats\nUsage counters.",
+    "menu": "/menu\nButtons for everything.",
+    "users": "/users (admin, private chat)\nTap a member to subscribe, ban, remove, send today's PDF or set papers.",
+}
+
+
+def _menu(admin):
+    b = lambda t, d: {"text": t, "callback_data": d}
+    rows = [[b("📰 Today's PDF", "do:/epaper"), b("📄 One paper", "do:/get")],
+            [b("☑️ My papers", "do:/papers"), b("📊 Status", "do:/status")],
+            [b("🔔 Subscribe", "do:/subscribe"), b("🔕 Stop", "do:/unsubscribe")],
+            [b("❓ Help", "do:/help")]]
+    if admin:
+        rows.append([b("👥 Members", "do:/users")])
+    return {"inline_keyboard": rows}
+
+
+def _members(users, ctx, page=0):
+    ids = list(users)
+    rows = [[{"text": _user_line(i, users[i], ctx)[:60], "callback_data": f"m:{i}:show"}]
+            for i in ids[page * 8:page * 8 + 8]]
+    nav = []
+    if page:
+        nav.append({"text": "‹ Prev", "callback_data": f"mp:{page - 1}"})
+    if (page + 1) * 8 < len(ids):
+        nav.append({"text": "Next ›", "callback_data": f"mp:{page + 1}"})
+    return {"inline_keyboard": rows + ([nav] if nav else [])}
+
+
+def _member(target, u, ctx):
+    b = lambda t, a: {"text": t, "callback_data": f"m:{target}:{a}"}
+    chosen = set(user_prefs(u, ctx))
+    rows = [[b("Stop daily" if u.get("sub", True) else "Start daily", "sub"),
+             b("Unban" if u.get("blocked") else "Ban", "ban")],
+            [b("Send today's PDF", "send"), b("Remove", "del")]]
+    rows += [[b(("✅ " if p["id"] in chosen else "⬜ ") + p["label"], "p." + p["id"])]
+             for p in ctx.get("papers") or []]
+    rows.append([{"text": "‹ Members", "callback_data": "mp:0"}])
+    return {"inline_keyboard": rows}
+
+
 def handle(db, token, msg, ctx, send=None):
     u, cid = register(db, msg)
     if not u:
@@ -284,19 +332,38 @@ def handle(db, token, msg, ctx, send=None):
     u.setdefault("cmds", {})
     u["cmds"][cmd] = int(u["cmds"].get(cmd) or 0) + 1
     bump(db, "commands")
-    admin = is_admin(cid, ctx)
+    # Admin = the person typing, so it also works inside the group.
+    sender = str((msg.get("from") or {}).get("id") or cid)
+    admin = is_admin(sender, ctx)
+    private = (msg.get("chat") or {}).get("type", "private") == "private"
+
+    if (not private and not admin and cmd in
+            ("/start", "/stop", "/subscribe", "/unsubscribe", "/papers", "/menu")):
+        _send(token, cid, "Only the admin can change group settings.", send)
+        return
+    if cmd in ("/admin", "/users", "/ban", "/unban", "/user") and not private:
+        _send(token, cid, "Member control works in a private chat with me.", send)
+        return
 
     if u.get("blocked") and not admin:
         _send(token, cid, "This chat is blocked from the e-paper bot.", send)
         return
 
-    if cmd == "/start":
+    if cmd == "/menu":
+        _send(token, cid, "What do you need?", send, markup=_menu(admin and private))
+    elif cmd == "/id":
+        _send(token, cid, f"Your ID: {sender}" if private else "Send /id in a private chat.", send)
+    elif cmd == "/help":
+        key = args[0].lstrip("/").lower() if args else ""
+        _send(token, cid, DETAILS.get(key) or HELP + (ADMIN_HELP if admin and private else "")
+              + "\n\nDetails: /help get", send)
+    elif cmd == "/start":
         u["sub"] = True
         bump(db, "starts")
         _send(token, cid,
               "Subscribed. Today's paper lands at 6:00 AM Dhaka.\n"
               "Use /papers to choose newspapers, /get to pull one now.\n\n"
-              + HELP + (ADMIN_HELP if admin else ""), send)
+              + HELP, send, markup=_menu(admin and private))
     elif cmd in ("/stop", "/unsubscribe"):
         u["sub"] = False
         bump(db, "stops")
@@ -356,18 +423,8 @@ def handle(db, token, msg, ctx, send=None):
             if not users:
                 _send(token, cid, "No users yet.", send)
                 return
-            rows = []
-            for ucid in list(users)[:30]:
-                uu = users[ucid]
-                act = "unban" if uu.get("blocked") else "ban"
-                rows.append([{
-                    "text": ("🚫 " if uu.get("blocked") else "✅ ")
-                            + _user_line(ucid, uu, ctx),
-                    "callback_data": f"{act}:{ucid}",
-                }])
-            _send(token, cid,
-                  f"{len(users)} known chat(s). Tap one to ban/unban:",
-                  send, markup={"inline_keyboard": rows})
+            _send(token, cid, f"{len(users)} member chat(s). Tap one:", send,
+                  markup=_members(users, ctx))
         elif cmd in ("/ban", "/unban"):
             target = args[0] if args else ""
             if target not in users:
@@ -423,7 +480,50 @@ def handle_callback(db, token, cb, ctx, send=None):
         return
     bump(db, "callbacks")
 
-    if data.startswith("pref:"):
+    sender = str((cb.get("from") or {}).get("id") or cid)
+    admin = is_admin(sender, ctx)
+    private = chat.get("type", "private") == "private"
+    if not private and not admin and data.startswith(("pref:", "do:/papers", "do:/subscribe", "do:/unsubscribe")):
+        answer("Admin only in the group.")
+        return
+
+    if data.startswith("do:"):
+        answer()
+        handle(db, token, {"chat": chat, "from": cb.get("from"), "text": data[3:]}, ctx, send)
+    elif data.startswith(("m:", "mp:")):
+        if not (admin and private):
+            answer("Admin only.")
+            return
+        users = db.get("users") or {}
+        if data.startswith("mp:"):
+            answer()
+            _send(token, cid, "Members:", send, markup=_members(users, ctx, int(data[3:])))
+            return
+        _, target, act = data.split(":", 2)
+        t = users.get(target)
+        if t is None:
+            answer("Not found.")
+            return
+        if act == "sub":
+            t["sub"] = not t.get("sub", True)
+        elif act in ("ban", "del") and is_admin(target, ctx):
+            answer("Cannot do that to an admin.")
+            return
+        elif act == "ban":
+            t["blocked"] = not t.get("blocked")
+        elif act == "del":
+            del users[target]
+            answer("Removed.")
+            return
+        elif act == "send":
+            answer("Building...")
+            ctx["epaper_now"](target, user_prefs(t, ctx), None)
+        elif act.startswith("p."):
+            chosen = set(user_prefs(t, ctx)) ^ {act[2:]}
+            t["prefs"] = [p["id"] for p in ctx.get("papers") or [] if p["id"] in chosen]
+        answer("Done.")
+        _send(token, cid, _user_line(target, t, ctx), send, markup=_member(target, t, ctx))
+    elif data.startswith("pref:"):
         pid = data[5:]
         if pid == "done":
             labels = {p["id"]: p["label"] for p in ctx.get("papers") or []}
@@ -510,6 +610,7 @@ def poll(token, db, ctx):
 
 
 COMMANDS = [
+    {"command": "menu", "description": "Buttons for everything"},
     {"command": "epaper", "description": "Today's PDF (your chosen papers)"},
     {"command": "get", "description": "Pull a specific paper"},
     {"command": "papers", "description": "Choose which newspapers you get"},
