@@ -1,20 +1,30 @@
 #!/usr/bin/env python3
-"""Daily HD e-paper -> single linked PDF for Prothom Alo + The Daily Star.
+"""Daily HD e-papers -> linked PDFs, per-user paper preferences.
 
-Source: epapers.vercel.app proxy endpoints (upstream APIs are not directly
-reachable). Pages are selected by their stable NewsProPageTitle.
+Papers (all via epapers.vercel.app, verified live 2026-12-16):
+  newspro kind  Prothom Alo, Daily Star, Daily Star Business
+                GetAllpages manifest + getingRectangleObject hotspots
+  popup kind    The Business Standard, Bonik Barta
+                /{slug}/api/get_pages/{YYYY-MM-DD} manifest +
+                /{slug}/api/popup_list/{date}/{page_id} hotspots
+                (coords normalized to width 1000; Bonik Barta upstream
+                was behind a Cloudflare challenge on 2026-12-16, so its
+                adapter fails soft and reports missing, never blocks
+                the other papers)
 
-HD rules verified on the live service:
-  Daily Star   .../<hash>_01_mr.jpg  ->  .../<hash>_01.jpg   (2424x3723)
-  Prothom Alo  .../<8hex><8hex>_01_hr.jpg -> .../<8hex>_01.jpg (2569x4032)
+Every selected page carries hotspot rectangles; each becomes a PDF /Link
+to that article's full crop (or article URL when the publisher gives
+one). Link coverage (linked/total rectangles) is logged and captioned;
+missing slots are named in the caption instead of silently dropped.
 
-Every page record also carries hotspot rectangles. Each rectangle is turned
-into a PDF /Link over the HD page image, pointing at that story's cropped
-article image (filepathstorypic) so a tap opens the readable crop in the
-browser.
+06:00 delivery: probe maybe_daily() is the owner; epaper.yml schedule is
+a serialized backup (same concurrency group). Existing subscribers keep
+the legacy default set (Prothom Alo + Daily Star + Business) until they
+change /papers. Broadcast builds one PDF per preference group.
 
-State file stores only the last fully-sent date.
-Runtime secrets (env): TG_TOKEN, TG_CHAT.
+Runtime secrets (env): TG_TOKEN, TG_CHAT, EPAPER_TOKEN, EPAPER_CHAT,
+EPAPER_ADMIN (comma-separated admin chat ids; defaults to EPAPER_CHAT /
+TG_CHAT), PROBE_KEY (subscriber store encryption, via epaper_bot).
 """
 import io
 import json
@@ -22,8 +32,8 @@ import os
 import re
 import sys
 import time
-import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 try:
     import epaper_bot as EB
@@ -35,51 +45,98 @@ STATE = os.path.join(HERE, "epaper_state.json")
 
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT", "")
-# Dedicated e-paper bot (@hawker0_bot). Falls back to the probe bot.
 EPAPER_TOKEN = os.environ.get("EPAPER_TOKEN", "")
 EPAPER_CHAT = os.environ.get("EPAPER_CHAT", "")
 
 BASE = "https://epapers.vercel.app"
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
 
+# Slot selection is TITLE-ONLY. Page numbers move when papers add/drop
+# pages (verified: DS Opinion p9 on 16/12, p7 on 15/12; PA International
+# p13/p11/p9 across three days), so there is deliberately NO page-number
+# or positional guessing anywhere. No title match = slot reported
+# missing in the caption, never a wrong page substituted.
+# slot: (name, title candidates, optional)
+# Optional slots (DS weekly reads) are included only on days they are
+# published; absence is normal, not "missing".
 PAPERS = [
     {
-        "label": "Prothom Alo",
-        "edition": 1,
-        "pages": "/prothomalo/api/GetAllpages",
+        "id": "prothomalo", "label": "Prothom Alo", "kind": "newspro",
+        "edition": 1, "pages": "/prothomalo/api/GetAllpages",
         "api": "/prothomalo/api",
         "slots": [
-            ("front", ["প্রথম পাতা"], "first"),
-            ("last", ["শেষ পাতা"], "last"),
-            ("international", ["আন্তর্জাতিক"], None),
-            ("editorial", ["অভিমত"], None),
-            ("opinion", ["মতামত"], None),
+            ("front", ["প্রথম পাতা"], False),
+            ("editorial", ["অভিমত", "সম্পাদকীয়"], False),
+            ("opinion", ["মতামত"], False),
+            ("international", ["আন্তর্জাতিক"], False),
+            ("back", ["শেষ পাতা"], False),
         ],
     },
     {
-        "label": "Daily Star",
-        "edition": 1,
-        "pages": "/dailystar/postapi/GetAllpagespost",
+        "id": "dailystar", "label": "Daily Star", "kind": "newspro",
+        "edition": 1, "pages": "/dailystar/postapi/GetAllpagespost",
         "api": "/dailystar/api",
         "slots": [
-            ("front", ["FRONT"], "first"),
-            ("last", ["BACK"], "last"),
-            ("international", ["INTERNATIONAL"], None),
-            ("editorial", ["EDITORIAL"], None),
-            ("opinion", ["OPINION"], None),
+            ("front", ["FRONT"], False),
+            ("editorial", ["EDITORIAL"], False),
+            ("opinion", ["OPINION"], False),
+            ("international", ["INTERNATIONAL"], False),
+            ("back", ["BACK"], False),
+            # Weekly reads: published on their weekdays only
+            # (titles verified in the manifest, Dec 2026).
+            ("weekly-weekend", ["WEEKEND"], True),
+            ("weekly-literature", ["LITERATURE"], True),
+            ("weekly-geopolitical", ["GEOPOLITICAL"], True),
+            ("weekly-infocus", ["INFOCUS"], True),
+            ("weekly-law", ["LAW"], True),
+            ("weekly-nextstep", ["NEXTSTEP"], True),
+            ("weekly-unheard", ["UNHEARD"], True),
         ],
     },
     {
-        "label": "Daily Star Business",
-        "edition": 7,
-        "pages": "/dailystar/postapi/GetAllpagespost",
-        "api": "/dailystar/api",
+        "id": "dailystar-business", "label": "Daily Star Business",
+        "kind": "newspro", "edition": 7,
+        "pages": "/dailystar/postapi/GetAllpagespost", "api": "/dailystar/api",
         "slots": [
-            ("front", ["BIZFRONT"], "first"),
-            ("last", ["BIZBACK"], "last"),
+            ("front", ["BIZFRONT"], False),
+            ("back", ["BIZBACK"], False),
+        ],
+    },
+    {
+        "id": "tbs", "label": "The Business Standard", "kind": "popup",
+        "slug": "tbsnews",
+        "slots": [
+            ("front", ["Front Page"], False),
+            ("opinion", ["Thoughts", "Opinion", "Editorial"], False),
+            ("international", ["World"], False),
+            ("back", ["Feature", "Back Page"], False),
+        ],
+    },
+    {
+        "id": "bonikbarta", "label": "Bonik Barta", "kind": "popup",
+        "slug": "bonikbarta",
+        "slots": [
+            ("front", ["প্রথম পাতা", "Front Page"], False),
+            ("editorial", ["সম্পাদকীয়", "অভিমত", "Editorial"], False),
+            ("opinion", ["মতামত", "Opinion"], False),
+            ("international", ["আন্তর্জাতিক", "International", "World"], False),
+            ("back", ["শেষ পাতা", "Back Page", "Back"], False),
         ],
     },
 ]
+PAPER_BY_ID = {p["id"]: p for p in PAPERS}
+# What existing subscribers already receive; unchanged until /papers.
+DEFAULT_PREFS = ["prothomalo", "dailystar", "dailystar-business"]
+CORE_SLOTS = {"editorial", "opinion", "thoughts"}
+
+
+def admin_ids():
+    raw = os.environ.get("EPAPER_ADMIN", "")
+    ids = {x.strip() for x in raw.split(",") if x.strip()}
+    for fallback in (EPAPER_CHAT, TG_CHAT):
+        if fallback:
+            ids.add(str(fallback))
+    return ids
 
 
 def get(url, timeout=60, tries=3):
@@ -109,6 +166,11 @@ def today_dhaka():
     return f"{g.tm_mday:02d}/{g.tm_mon:02d}/{g.tm_year}"
 
 
+def iso_date(date_str):
+    d, m, y = date_str.split("/")
+    return f"{y}-{m}-{d}"
+
+
 def _slots_from_env():
     """EPAPER_SLOTS='{"Prothom Alo": ["প্রথম পাতা", "শেষ পাতা"]}'"""
     raw = os.environ.get("EPAPER_SLOTS", "").strip()
@@ -120,11 +182,12 @@ def _slots_from_env():
         print(f"EPAPER_SLOTS ignored: {e}")
         return
     for cfg in PAPERS:
-        titles = want.get(cfg["label"]) or want.get(cfg["label"].split()[0])
+        titles = want.get(cfg["label"]) or want.get(cfg["id"])
         if not titles:
             continue
         cfg["slots"] = [
-            (re.sub(r"[^a-z0-9]+", "-", t.lower()).strip("-") or f"p{i}", [t], None)
+            (re.sub(r"[^a-z0-9]+", "-", t.lower()).strip("-") or f"p{i}",
+             [t], False)
             for i, t in enumerate(titles)
         ]
         print(f"{cfg['label']}: {len(titles)} slots from EPAPER_SLOTS")
@@ -133,29 +196,11 @@ def _slots_from_env():
 _slots_from_env()
 
 
-def dump_pages(date_str):
-    """EPAPER_DISCOVER=1 prints every page the API offers, for slot tuning."""
-    if os.environ.get("EPAPER_DISCOVER") != "1":
-        return
-    for cfg in PAPERS:
-        try:
-            rows = get_json(
-                f"{BASE}{cfg['pages']}?editionid={cfg['edition']}&editiondate={date_str}"
-            )
-        except Exception as e:
-            print(f"{cfg['label']}: {e}")
-            continue
-        print(f"[{cfg['label']}] {len(rows)} pages")
-        for p in rows:
-            print(
-                f"   ed{p.get('EditionID')} p{p.get('PageNo')} id{p.get('PageId')} "
-                f"{p.get('NewsProPageTitle')!r}"
-            )
-
-
-def hd_urls(paper, page):
-    """Best-first HD candidates for one page record."""
-    if paper == "Prothom Alo":
+def hd_urls(cfg, page):
+    """Best-first HD candidates for one normalized page record."""
+    if page.get("_hd"):
+        return page["_hd"]
+    if cfg["id"] == "prothomalo":
         hr = page.get("XHighResolution") or ""
         out = []
         m = re.match(r"^(.*/)([0-9a-f]{8})[0-9a-f]{8}_(\d+)_hr\.jpg$", hr)
@@ -193,20 +238,13 @@ def as_int(v, d=0):
 
 
 def page_no(p):
-    try:
-        return int(p.get("PageNo") or 0)
-    except Exception:
-        return 0
+    return as_int(p.get("PageNo"), 0)
 
 
-def pick(pages, candidates, edition, fallback, used=()):
-    """Match a section by title, preferring this paper's main edition.
-
-    Titles are the only cross-day key the API offers (PageId changes daily),
-    so nothing is pinned to a page number. Ties between two pages carrying the
-    same section name (e.g. an edition-specific duplicate) are settled by
-    EditionID, then by the earlier candidate, then by page order.
-    """
+def pick(pages, candidates, edition, used=()):
+    """Title match only. Exact > prefix > substring; ties settled by
+    main edition, then candidate order, then page order. Returns the
+    page or None — never guesses by page number or position."""
     best = None
     for p in pages:
         if p.get("PageId") in used:
@@ -224,21 +262,88 @@ def pick(pages, candidates, edition, fallback, used=()):
                 rank = 1
             else:
                 continue
-            key = (rank, 1 if as_int(p.get("EditionID"), -1) == as_int(edition, -2) else 0, -i, -page_no(p))
+            key = (rank,
+                   1 if as_int(p.get("EditionID"), -1) == as_int(edition, -2) else 0,
+                   -i, -page_no(p))
             if best is None or key > best[0]:
                 best = (key, p)
             break
-    if best is not None:
-        return best[1], False
-    if not fallback:
-        return None, False
-    fresh = sorted(
-        (p for p in pages if p.get("PageId") not in used),
-        key=page_no,
-    )
-    if not fresh:
-        return None, False
-    return (fresh[0] if fallback == "first" else fresh[-1]), True
+    return best[1] if best else None
+
+
+def fetch_manifest(cfg, date_str):
+    """Normalized page rows for either adapter kind."""
+    if cfg["kind"] == "newspro":
+        rows = get_json(
+            f"{BASE}{cfg['pages']}?editionid={cfg['edition']}"
+            f"&editiondate={date_str}")
+        return rows if isinstance(rows, list) else []
+    # popup kind: {status, pages:[{number,name,id,link,thumb}]}
+    data = get_json(f"{BASE}/{cfg['slug']}/api/get_pages/{iso_date(date_str)}")
+    rows = data.get("pages") if isinstance(data, dict) else None
+    if not rows:
+        raise IOError(f"empty manifest: {str(data)[:80]}")
+    out = []
+    for r in rows:
+        link = (r.get("link") or "").replace("\\/", "/")
+        # styles/page_mapper/public/... -> original full-res file
+        hd = re.sub(r"/styles/[^/]+/public/", "/", link).split("?")[0]
+        out.append({
+            "PageId": r.get("id"),
+            "PageNo": r.get("number"),
+            "NewsProPageTitle": r.get("name") or "",
+            "EditionID": 1,
+            "_hd": [u for u in (hd, link) if u.startswith("http")],
+        })
+    return out
+
+
+def dump_pages(date_str, paper_ids):
+    if os.environ.get("EPAPER_DISCOVER") != "1":
+        return
+    for pid in paper_ids:
+        cfg = PAPER_BY_ID[pid]
+        try:
+            rows = fetch_manifest(cfg, date_str)
+        except Exception as e:
+            print(f"[{cfg['label']}] {e}")
+            continue
+        print(f"[{cfg['label']}] {len(rows)} pages")
+        for p in rows:
+            print(f"   ed{p.get('EditionID')} p{p.get('PageNo')} "
+                  f"id{p.get('PageId')} {p.get('NewsProPageTitle')!r}")
+
+
+def collect(date_str, paper_ids):
+    """Select slot pages. One paper failing never blocks the others."""
+    dump_pages(date_str, paper_ids)
+    items, missing = [], []
+    for pid in paper_ids:
+        cfg = PAPER_BY_ID.get(pid)
+        if not cfg:
+            missing.append(f"unknown paper {pid}")
+            continue
+        try:
+            rows = fetch_manifest(cfg, date_str)
+        except Exception as e:
+            print(f"  {cfg['label']}: manifest failed: {str(e)[:90]}")
+            missing += [f"{cfg['label']}/{s}" for s, _, opt in cfg["slots"]
+                        if not opt]
+            continue
+        used = set()
+        for slot, cands, optional in cfg["slots"]:
+            p = pick(rows, cands, cfg.get("edition", 1), used)
+            if not p or not hd_urls(cfg, p):
+                if not optional:
+                    missing.append(f"{cfg['label']}/{slot}")
+                continue
+            used.add(p.get("PageId"))
+            print(f"  {cfg['label']} {slot}: p{p.get('PageNo')} "
+                  f"id{p.get('PageId')} {p.get('NewsProPageTitle')!r}")
+            items.append({"cfg": cfg, "slot": slot, "page": p,
+                          "title": p.get("NewsProPageTitle") or slot,
+                          "date": date_str})
+    return items, missing
 
 
 def story_pic(api, sid, depth=3):
@@ -257,18 +362,44 @@ def story_pic(api, sid, depth=3):
     return None
 
 
-def page_links(cfg, page, w, h, tries=2):
-    """Hotspot rects -> (x0, y0, x1, y1, url). Retries an empty page."""
-    links = []
+def _dedupe_links(links):
+    """Drop exact duplicates and rects fully covered by a same-URL rect.
+    Smaller rects last so they sit on top in PDF annotation order."""
+    seen, out = set(), []
+    for lk in links:
+        key = (round(lk[0]), round(lk[1]), round(lk[2]), round(lk[3]), lk[4])
+        if key not in seen:
+            seen.add(key)
+            out.append(lk)
+    out.sort(key=lambda l: -((l[2] - l[0]) * (l[3] - l[1])))
+    kept = []
+    for lk in out:
+        covered = any(
+            k[4] == lk[4] and k[0] <= lk[0] and k[1] <= lk[1]
+            and k[2] >= lk[2] and k[3] >= lk[3] and k is not lk
+            for k in kept)
+        if not covered:
+            kept.append(lk)
+    return kept
+
+
+def page_links(it, w, h, tries=2):
+    """-> (links, total_rectangles). Retries a page that yields nothing."""
+    cfg, page = it["cfg"], it["page"]
     for attempt in range(tries):
-        links = _page_links_once(cfg, page, w, h)
-        if links:
-            break
+        links, total = (_popup_links(it, w, h) if cfg["kind"] == "popup"
+                        else _newspro_links(it, w, h))
+        if links or attempt + 1 >= tries:
+            links = _dedupe_links(links)
+            print(f"    {cfg['label']}/{it['slot']}: "
+                  f"{len(links)}/{total} rectangles linked")
+            return links, total
         time.sleep(3)
-    return links
+    return [], 0
 
 
-def _page_links_once(cfg, page, w, h):
+def _newspro_links(it, w, h):
+    cfg, page = it["cfg"], it["page"]
     api = cfg["api"]
     pw = float(page.get("PageWidth") or page.get("pageImageWidth") or w)
     ph = float(page.get("PageHeight") or page.get("pageImageHeight") or h)
@@ -277,26 +408,29 @@ def _page_links_once(cfg, page, w, h):
         hs = get_json(f"{BASE}{api}/getingRectangleObject?pageid={page['PageId']}")
     except Exception as e:
         print(f"    hotspots failed: {str(e)[:60]}")
-        return []
+        return [], 0
     hs = hs if isinstance(hs, list) else []
-    out, skipped = [], 0
-    for x in hs:
-        url = None
-        link = x.get("Url") or ""
-        if x.get("HaveLink") and link.startswith("http"):
-            url = link
-        elif x.get("ObjectId"):
+
+    def resolve(x):
+        link = (x.get("Url") or "").replace("\\", "/")
+        if link.startswith("http"):
+            return link  # valid URL counts even if HaveLink flag is false
+        if x.get("ObjectId"):
             if x.get("ObjectType") == 2:
-                url = story_pic(api, x["ObjectId"])
-            else:
-                try:
-                    d = get_json(f"{BASE}{api}/getpicturedetail?Pic_id={x['ObjectId']}")
-                    p = (d.get("ImagePath") or "").replace("\\", "/")
-                    url = p if p.startswith("http") else None
-                except Exception:
-                    url = None
+                return story_pic(api, x["ObjectId"])
+            try:
+                d = get_json(f"{BASE}{api}/getpicturedetail?Pic_id={x['ObjectId']}")
+                p = (d.get("ImagePath") or "").replace("\\", "/")
+                return p if p.startswith("http") else None
+            except Exception:
+                return None
+        return None
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        urls = list(ex.map(resolve, hs))
+    out = []
+    for x, url in zip(hs, urls):
         if not url:
-            skipped += 1
             continue
         try:
             x0 = float(x["Rect_Left"]) * sx
@@ -304,36 +438,60 @@ def _page_links_once(cfg, page, w, h):
             y0 = float(x["Rect_Top"]) * sy
             y1 = float(x["Rect_Bottom"]) * sy
         except Exception:
-            skipped += 1
             continue
         x0, x1 = max(0.0, min(x0, x1)), min(w, max(x0, x1))
         y0, y1 = max(0.0, min(y0, y1)), min(h, max(y0, y1))
-        if x1 - x0 < 10 or y1 - y0 < 10:
-            skipped += 1
+        if x1 - x0 >= 10 and y1 - y0 >= 10:
+            out.append((x0, y0, x1, y1, url))
+    return out, len(hs)
+
+
+def _popup_links(it, w, h):
+    cfg, page = it["cfg"], it["page"]
+    url = (f"{BASE}/{cfg['slug']}/api/popup_list/"
+           f"{iso_date(it['date'])}/{page['PageId']}")
+    try:
+        data = get_json(url)
+    except Exception as e:
+        print(f"    hotspots failed: {str(e)[:60]}")
+        return [], 0
+    rows = list(data.values()) if isinstance(data, dict) else (
+        data if isinstance(data, list) else [])
+    scale = w / 1000.0  # coords normalized to width 1000, same both axes
+    out = []
+    for x in rows:
+        if not isinstance(x, dict):
             continue
-        out.append((x0, y0, x1, y1, url))
-    print(
-        f"    hotspots {len(hs)} -> links {len(out)} "
-        f"(story/pic resolved, skipped {skipped})"
-    )
-    return out
+        # Prefer the full article URL, then the article crop image.
+        link = ""
+        for key in ("news_link", "link", "link2"):
+            v = (x.get(key) or "").replace("\\/", "/")
+            if v.startswith("http"):
+                link = v
+                break
+        if not link:
+            continue
+        try:
+            x0 = float(x["x"]) * scale
+            y0 = float(x["y"]) * scale
+            x1 = x0 + float(x["width"]) * scale
+            y1 = y0 + float(x["height"]) * scale
+        except Exception:
+            continue
+        x0, x1 = max(0.0, x0), min(w, x1)
+        y0, y1 = max(0.0, y0), min(h, y1)
+        if x1 - x0 >= 10 and y1 - y0 >= 10:
+            out.append((x0, y0, x1, y1, link))
+    return out, len(rows)
 
 
 LADDER = [
-    (1600, 85),
-    (1500, 84),
-    (1400, 84),
-    (1350, 83),
-    (1300, 82),
-    (1250, 82),
-    (1200, 83),
-    (1100, 85),
-    (1000, 88),
+    (1600, 85), (1500, 84), (1400, 84), (1350, 83), (1300, 82),
+    (1250, 82), (1200, 83), (1100, 85), (1000, 86), (950, 86), (900, 88),
 ]
 
 
 def encode_page(it, width, quality):
-    """Downscale (halftone noise is thrown away), sharpen, baseline JPEG."""
     from PIL import Image, ImageFilter
 
     im = Image.open(io.BytesIO(it["blob"]))
@@ -344,22 +502,21 @@ def encode_page(it, width, quality):
         im = im.resize((width, max(1, round(h0 * width / w0))), Image.LANCZOS)
         im = im.filter(ImageFilter.UnsharpMask(radius=1.2, percent=85, threshold=2))
     buf = io.BytesIO()
-    im.save(
-        buf, "JPEG", quality=quality, optimize=True, subsampling=2, progressive=False
-    )
+    im.save(buf, "JPEG", quality=quality, optimize=True,
+            subsampling=2, progressive=False)
     return buf.getvalue()
 
 
-def build_pdf(items, path, target_w=595.0):
+def build_pdf(items, path, target_w=595.0, title="E-papers"):
     from reportlab import rl_config
 
-    # Binary DCTDecode streams: ASCII85 wrapping inflated every page by 25%.
     rl_config.useA85 = 0
     from reportlab.lib.utils import ImageReader
     from reportlab.pdfgen import canvas
 
     c = canvas.Canvas(path)
-    c.setTitle("E-papers")
+    c.setTitle(title)
+    c.setAuthor("sys-probe e-paper")
     for it in items:
         w, h = it["size"]
         s = target_w / float(w)
@@ -367,12 +524,8 @@ def build_pdf(items, path, target_w=595.0):
         blob = it.get("enc") or it["blob"]
         c.drawImage(ImageReader(io.BytesIO(blob)), 0, 0, w * s, h * s)
         for x0, y0, x1, y1, url in it["links"]:
-            c.linkURL(
-                url,
-                (x0 * s, (h - y1) * s, x1 * s, (h - y0) * s),
-                relative=0,
-                thickness=0,
-            )
+            c.linkURL(url, (x0 * s, (h - y1) * s, x1 * s, (h - y0) * s),
+                      relative=0, thickness=0)
         key = "p%d" % it["n"]
         c.bookmarkPage(key)
         c.addOutlineEntry(it["label"], key, level=0)
@@ -381,11 +534,11 @@ def build_pdf(items, path, target_w=595.0):
 
 
 def discover_chat(token):
-    """Last chat that talked to this bot, so /start alone binds delivery."""
     if not token:
         return ""
     try:
-        d = get_json(f"https://api.telegram.org/bot{token}/getUpdates?offset=-1&limit=1", 20)
+        d = get_json(
+            f"https://api.telegram.org/bot{token}/getUpdates?offset=-1&limit=1", 20)
     except Exception:
         return ""
     for u in reversed(d.get("result") or []):
@@ -396,7 +549,8 @@ def discover_chat(token):
     return ""
 
 
-def send_document(chat, blob, filename, caption, mime="application/pdf", token=None):
+def send_document(chat, blob, filename, caption, mime="application/pdf",
+                  token=None):
     token = token or TG_TOKEN
     if not (token and chat):
         print(f"[DRY-RUN] {filename} ({len(blob) // 1024} KB) {caption}")
@@ -433,44 +587,118 @@ def save_state(st):
         print("state save failed:", str(e)[:80])
 
 
-def collect(date_str):
-    dump_pages(date_str)
+def build_for(paper_ids, date_str, retries=1, wait=180):
+    """Build one PDF for a paper set. -> dict(blob, filename, caption,
+    pages, missing, links, rects) or None when nothing usable."""
+    from PIL import Image
+
+    paper_ids = [p for p in paper_ids if p in PAPER_BY_ID] or list(DEFAULT_PREFS)
+    expect = sum(1 for p in paper_ids for _, _, opt in PAPER_BY_ID[p]["slots"] if not opt)
     items, missing = [], []
-    for cfg in PAPERS:
+    for attempt in range(max(1, retries)):
+        items, missing = collect(date_str, paper_ids)
+        core_missing = [m for m in missing
+                        if m.rsplit("/", 1)[-1] in CORE_SLOTS]
+        if len(items) >= expect or (items and not core_missing):
+            break
+        if attempt + 1 < retries:
+            print(f"attempt {attempt + 1}: {len(items)}/{expect} pages, "
+                  f"core missing {core_missing}, wait {wait}s")
+            time.sleep(wait)
+    if not items:
+        print(f"no pages collected for {paper_ids} on {date_str}")
+        return None
+
+    def fetch(it):
         try:
-            rows = get_json(
-                f"{BASE}{cfg['pages']}?editionid={cfg['edition']}&editiondate={date_str}"
-            )
+            return it, fetch_best(hd_urls(it["cfg"], it["page"]))
         except Exception as e:
-            missing.append(f"{cfg['label']}: api {str(e)[:60]}")
-            continue
-        rows = rows if isinstance(rows, list) else []
-        used = set()
-        for slot, cands, fallback in cfg["slots"]:
-            p, inferred = pick(rows, cands, cfg["edition"], fallback, used)
-            if not p or not hd_urls(cfg["label"], p):
-                missing.append(f"{cfg['label']}/{slot}")
+            return it, (None, f"{it['cfg']['label']}/{it['slot']} {str(e)[:50]}")
+
+    built = []
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for it, (blob, used) in ex.map(fetch, items):
+            if blob is None:
+                missing.append(used)
                 continue
-            used.add(p.get("PageId"))
-            note = " (inferred: no title match)" if inferred else ""
-            print(
-                f"  {cfg['label']} {slot}: ed{p.get('EditionID')} "
-                f"p{p.get('PageNo')} id{p.get('PageId')} "
-                f"{p.get('NewsProPageTitle')!r}{note}"
-            )
-            items.append(
-                {
-                    "cfg": cfg,
-                    "slot": slot,
-                    "page": p,
-                    "title": p.get("NewsProPageTitle") or slot,
-                }
-            )
-    return items, missing
+            built.append({
+                "n": len(built) + 1,
+                "size": Image.open(io.BytesIO(blob)).size,
+                "blob": blob, "used": used, "page": it["page"],
+                "cfg": it["cfg"], "slot": it["slot"], "title": it["title"],
+                "date": date_str,
+                "label": f"{it['cfg']['label']} - {it['title']}",
+            })
+    if not built:
+        return None
+
+    def links(it):
+        w, h = it["size"]
+        return page_links(it, w, h)
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for it, (lk, total) in zip(built, ex.map(links, built)):
+            it["links"], it["rects"] = lk, total
+    nolink = [f"{it['cfg']['label']}/{it['slot']}"
+              for it in built if not it["links"]]
+    nlinks = sum(len(x["links"]) for x in built)
+    nrects = sum(x["rects"] for x in built)
+
+    budget = int(float(os.environ.get("EPAPER_MAX_MB", "15")) * 1024 * 1024)
+    cache = {}
+
+    def enc_at(i):
+        if i not in cache:
+            w, q = LADDER[i]
+            cache[i] = [(it, encode_page(it, w, q)) for it in built]
+        return cache[i]
+
+    i = 4
+    while True:
+        width, q = LADDER[i]
+        enc = enc_at(i)
+        total = sum(len(b) for _, b in enc)
+        print(f"  {width}px q{q}: {total // 1024} KB")
+        if total > budget:
+            if i + 1 >= len(LADDER):
+                break
+            i += 1
+            continue
+        if i > 0:
+            up = enc_at(i - 1)
+            if sum(len(b) for _, b in up) <= budget:
+                i -= 1
+                enc = up
+                width, q = LADDER[i]
+        break
+    for it, b in enc:
+        it["enc"] = b
+
+    suffix = "" if set(paper_ids) == set(DEFAULT_PREFS) else (
+        "-" + "-".join(paper_ids))
+    filename = "epapers-" + date_str.replace("/", "-") + suffix + ".pdf"
+    path = os.path.join(HERE, filename)
+    build_pdf(built, path, title=f"E-papers {date_str}")
+    blob = open(path, "rb").read()
+    size = len(blob)
+    os.unlink(path)
+
+    counts = {}
+    for it in built:
+        counts[it["cfg"]["label"]] = counts.get(it["cfg"]["label"], 0) + 1
+    cap = (f"E-papers {date_str} - {len(built)} pages at {width}px, "
+           f"{size / 1048576:.1f} MB, {nlinks}/{nrects} article links.\n"
+           + ", ".join(f"{k} x{v}" for k, v in counts.items()))
+    if missing:
+        cap += "\nMissing: " + ", ".join(missing)
+    if nolink:
+        cap += "\nNo links on: " + ", ".join(nolink)
+    return {"blob": blob, "filename": filename, "caption": cap,
+            "pages": len(built), "missing": missing,
+            "links": nlinks, "rects": nrects}
 
 
 def _pending(db, date_str, cap):
-    """Subscribers still owed today's PDF, in join order."""
     out = []
     if not (db and EB):
         return out
@@ -486,208 +714,129 @@ def _pending(db, date_str, cap):
     return out
 
 
-def run(date_str=None, chat=None, force=False, retries=1, wait=300, token=None):
-    from concurrent.futures import ThreadPoolExecutor
-    from PIL import Image
+def _ctx(db):
+    return {
+        "papers": [{"id": p["id"], "label": p["label"]} for p in PAPERS],
+        "default_prefs": list(DEFAULT_PREFS),
+        "admin_ids": admin_ids(),
+        "status": status_text(),
+        "epaper_now": lambda cid, pids, d: run(
+            date_str=d or today_dhaka(), chat=cid, force=True,
+            paper_ids=pids, token=EPAPER_TOKEN or TG_TOKEN),
+    }
 
+
+def run(date_str=None, chat=None, force=False, retries=1, wait=180,
+        token=None, paper_ids=None):
     date_str = date_str or today_dhaka()
     st = load_state()
-
-    if not force and st.get("last") == date_str:
-        print(f"already sent for {date_str}, skipping")
-        return -1, 0, []
-
-    # An explicit chat means the sys-probe /epaper command: reply with that bot.
-    # Otherwise deliver through the dedicated e-paper bot.
-    explicit = chat is not None
     dry = os.environ.get("EPAPER_DRY") == "1"
+    explicit = chat is not None
+
+    if not force and not explicit and not dry and st.get("last") == date_str:
+        db = EB.load() if EB else None
+        if not _pending(db, date_str, 1):
+            print(f"already sent for {date_str}, skipping")
+            return -1, 0, []
+
     if dry:
-        token, chat = "", "dry"
-    elif chat:
-        token = token or TG_TOKEN
-    else:
+        pids = paper_ids or [p["id"] for p in PAPERS]
+        built = build_for(pids, date_str, retries=retries, wait=wait)
+        if not built:
+            return 0, 0, ["no pages"]
+        print(f"DRY RUN: {built['filename']} "
+              f"{len(built['blob']) // 1024} KB\n{built['caption']}")
+        return 1, built["pages"], built["missing"]
+
+    if explicit:
         token = token or EPAPER_TOKEN or TG_TOKEN
-    db = None
-    if not dry and chat is None and EB:
-        db = EB.load()
+        built = build_for(paper_ids or DEFAULT_PREFS, date_str,
+                          retries=retries, wait=wait)
+        if not built:
+            return 0, 0, ["no pages"]
+        try:
+            ok = send_document(chat, built["blob"], built["filename"],
+                               built["caption"], token=token)
+        except Exception as e:
+            print("send failed:", str(e)[:140])
+            ok = False
+        return (1 if ok else 0), built["pages"], built["missing"]
+
+    # Broadcast: one PDF per preference group, 06:00 set unchanged by
+    # default. A group that fails to build does not block other groups.
+    token = token or EPAPER_TOKEN or TG_TOKEN
+    db = EB.load() if EB else None
+    if db is not None and db.get("_load_failed"):
+        print("subscriber store not decrypted; broadcast aborted "
+              "(check PROBE_KEY). Store left untouched.")
+        return 0, 0, ["store locked"]
+    if EB:
         EB.publish_commands(token)
-        if not EB.subscribers(db) and EPAPER_CHAT:
-            chat = EPAPER_CHAT
-    if not dry and chat is None and not (db and EB.subscribers(db)):
+    ctx = _ctx(db)
+    if db is None or not EB.subscribers(db):
         chat = EPAPER_CHAT or discover_chat(token)
         if not chat:
             print("e-paper: no subscribers yet, send /start to the e-paper bot")
             return 0, 0, ["chat"]
         if db is not None:
-            u = db["users"].setdefault(
-                str(chat),
-                {"sub": True, "joined": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
-            )
+            u = db["users"].setdefault(str(chat), {
+                "sub": True,
+                "joined": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
             u["sub"] = True
 
-    expect = sum(len(c["slots"]) for c in PAPERS)
-    need = int(os.environ.get("EPAPER_MIN_PAGES", "0") or 0) or expect
-    items, missing = [], []
-    for attempt in range(max(1, retries)):
-        items, missing = collect(date_str)
-        if len(items) >= need:
-            missing = []
-            break
-        if attempt + 1 < retries:
-            print(f"attempt {attempt + 1}: {len(items)}/{expect} pages, wait {wait}s")
-            time.sleep(wait)
+    batch = int(os.environ.get("EPAPER_MAX_SEND", "15") or 15)
+    gap = float(os.environ.get("EPAPER_SEND_GAP", "2.5"))
+    targets = _pending(db, date_str, batch) if db else [str(chat)]
+    groups = {}
+    for cid in targets:
+        u = (db.get("users") or {}).get(cid) or {} if db else {}
+        prefs = tuple(EB.user_prefs(u, ctx)) if EB else tuple(DEFAULT_PREFS)
+        groups.setdefault(prefs, []).append(cid)
+    print(f"broadcast: {len(targets)} recipient(s) in {len(groups)} "
+          f"preference group(s)")
 
-    if len(items) < need:
-        print(f"incomplete ({len(items)}/{need} needed), not sending. missing={missing}")
-        return 0, len(items), missing
-
-    def fetch(it):
-        try:
-            return it, fetch_best(hd_urls(it["cfg"]["label"], it["page"]))
-        except Exception as e:
-            return it, (None, f"{it['cfg']['label']}/{it['slot']} {str(e)[:50]}")
-
-    built = []
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        for it, (blob, used) in ex.map(fetch, items):
-            if blob is None:
-                missing.append(used)
-                continue
-            built.append(
-                {
-                    "n": len(built) + 1,
-                    "size": Image.open(io.BytesIO(blob)).size,
-                    "blob": blob,
-                    "used": used,
-                    "page": it["page"],
-                    "cfg": it["cfg"],
-                    "slot": it["slot"],
-                    "title": it["title"],
-                    "label": f"{it['cfg']['label']} - {it['title']}",
-                }
-            )
-
-    if len(built) < need:
-        print(f"downloads incomplete ({len(built)}/{need} needed), not sending")
-        return 0, len(built), missing
-
-    def links(it):
-        from PIL import Image
-
-        w, h = Image.open(io.BytesIO(it["blob"])).size
-        return page_links(it["cfg"], it["page"], w, h)
-
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        for it, lk in zip(built, ex.map(links, built)):
-            it["links"] = lk
-    nolink = [f"{it['cfg']['label']}/{it['slot']}" for it in built if not it["links"]]
-    if nolink:
-        print("pages without links:", ", ".join(nolink))
-
-    path = os.path.join(HERE, "epapers-" + date_str.replace("/", "-") + ".pdf")
-    budget = int(float(os.environ.get("EPAPER_MAX_MB", "10")) * 1024 * 1024)
-    cache = {}
-
-    def enc_at(i):
-        if i not in cache:
-            w, q = LADDER[i]
-            cache[i] = [(it, encode_page(it, w, q)) for it in built]
-        return cache[i]
-
-    try:
-        i = 4  # 1300px is the usual landing spot; probe one step up/down
-        while True:
-            width, q = LADDER[i]
-            enc = enc_at(i)
-            total = sum(len(b) for _, b in enc)
-            print(f"  {width}px q{q}: {total // 1024} KB")
-            if total > budget:
-                if i + 1 >= len(LADDER):
-                    break
-                i += 1
-                continue
-            if i > 0:
-                up = enc_at(i - 1)
-                if sum(len(b) for _, b in up) <= budget:
-                    i -= 1
-                    enc = up
-                    width, q = LADDER[i]
-            break
-        for it, b in enc:
-            it["enc"] = b
-        pick = (width, q)
-        build_pdf(built, path)
-        size = os.path.getsize(path)
-        blob = open(path, "rb").read()
-        os.unlink(path)
-    except ImportError as e:
-        print("pdf libs missing:", str(e)[:120])
-        return 0, len(built), missing + ["reportlab/pillow missing"]
-    except Exception as e:
-        print("pdf build failed:", str(e)[:160])
-        return 0, len(built), missing + ["pdf build failed"]
-
-    nlinks = sum(len(x["links"]) for x in built)
-    cap = (
-        f"E-papers {date_str} - {len(built)} pages at {pick[0]}px, "
-        f"{size // (1024 * 1024)} MB, {nlinks} tappable article links.\n"
-        + ", ".join(f"{c['label']} x{len(c['slots'])}" for c in PAPERS)
-        + (f"\nNo links on: {', '.join(nolink)}" if nolink else "")
-    )
-    if dry:
-        print(f"DRY RUN: built {os.path.basename(path)}, {size // 1024} KB, {nlinks} links")
-        print(cap)
-        return 1, len(built), missing
-
-    sent_ok, failed = 0, 0
-    if chat:
-        try:
-            sent_ok += 1 if send_document(chat, blob, os.path.basename(path), cap, token=token) else 0
-        except Exception as e:
-            print("send failed:", str(e)[:140])
-            failed += 1
-        if db is not None and sent_ok:
-            (db["users"].setdefault(str(chat), {}))["last_sent"] = date_str
+    sent_ok, failed, pages, missing_all = 0, 0, 0, []
+    for prefs, cids in groups.items():
+        built = build_for(list(prefs), date_str, retries=retries, wait=wait)
+        if not built:
+            missing_all.append("build failed: " + ",".join(prefs))
+            failed += len(cids)
+            continue
+        pages = max(pages, built["pages"])
+        missing_all += built["missing"]
+        for cid in cids:
+            u = db["users"].setdefault(cid, {}) if db else {}
             try:
-                EB.save(db)
-            except Exception:
-                pass
-    else:
-        batch = int(os.environ.get("EPAPER_MAX_SEND", "15") or 15)
-        gap = float(os.environ.get("EPAPER_SEND_GAP", "2.5"))
-        targets = _pending(db, date_str, batch)
-        print(f"broadcast: {len(EB.subscribers(db))} subscribers, {len(targets)} this run")
-        for cid in targets:
-            u = db["users"].setdefault(cid, {})
-            try:
-                ok = send_document(cid, blob, os.path.basename(path), cap, token=token)
+                ok = send_document(cid, built["blob"], built["filename"],
+                                   built["caption"], token=token)
             except Exception as e:
                 ok = False
                 print(f"  {cid}: {str(e)[:90]}")
             if ok:
                 u["last_sent"] = date_str
+                u["fails"] = 0
                 sent_ok += 1
-                EB.bump(db, "pdf_sent")
+                if EB and db is not None:
+                    EB.bump(db, "pdf_sent")
             else:
                 u["last_fail"] = date_str
                 u["fails"] = int(u.get("fails") or 0) + 1
                 failed += 1
-            EB.save(db)
+            if EB and db is not None:
+                EB.save(db)
             time.sleep(gap)
+    if db is not None:
         db.setdefault("totals", {})["last_broadcast"] = {
-            "date": date_str,
-            "sent": sent_ok,
-            "failed": failed,
-        }
+            "date": date_str, "sent": sent_ok, "failed": failed}
         EB.save(db)
-    print(f"pdf {size // 1024} KB, links={nlinks}, sent={sent_ok}, failed={failed}")
+    print(f"broadcast done: sent={sent_ok} failed={failed}")
 
-    if sent_ok and not explicit and not _pending(db, date_str, 1):
+    if sent_ok and not _pending(db, date_str, 1):
         st["last"] = date_str
         st["sent_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        st["pages"] = len(built)
+        st["pages"] = pages
         save_state(st)
-    return (1 if sent_ok else 0), len(built), missing
+    return (1 if sent_ok else 0), pages, missing_all
 
 
 def status_text():
@@ -697,11 +846,12 @@ def status_text():
     except Exception:
         db = {}
     subs = len(EB.subscribers(db)) if (EB and db) else 0
-    return (
-        f"last send: {st.get('last') or 'never'}"
-        + (f" at {st.get('sent_at')}" if st.get("sent_at") else "")
-        + f"\npages {st.get('pages') or '?'}, subscribers {subs}"
-    )
+    papers = ", ".join(p["label"] for p in PAPERS)
+    return (f"last send: {st.get('last') or 'never'}"
+            + (f" at {st.get('sent_at')}" if st.get("sent_at") else "")
+            + f"\npages {st.get('pages') or '?'}, subscribers {subs}"
+            + f"\npapers available: {papers}"
+            + "\n/papers to choose yours, /get to pull one now")
 
 
 def tick():
@@ -712,18 +862,17 @@ def tick():
     if not token:
         return
     db = EB.load()
-    ctx = {
-        "status": status_text(),
-        "epaper_now": lambda cid: run(date_str=today_dhaka(), chat=cid, force=True, token=token),
-    }
+    if db.get("_load_failed"):
+        print("epaper bot tick skipped: store not decrypted (PROBE_KEY?)")
+        return
     try:
-        EB.poll(token, db, ctx)
+        EB.poll(token, db, _ctx(db))
     finally:
         EB.save(db)
 
 
 def maybe_daily():
-    """Called from the 10-minute probe: first run after 06:00 Dhaka wins."""
+    """Called from the probe: first run after 06:00 Dhaka wins."""
     try:
         tick()
     except Exception as e:
@@ -732,7 +881,6 @@ def maybe_daily():
     g = time.gmtime(time.time() + 6 * 3600)
     if g.tm_hour < 6 or g.tm_hour >= 13:
         return
-
     date_str = today_dhaka()
     if load_state().get("last") == date_str:
         if not (EB and _pending(EB.load(), date_str, 1)):
@@ -740,14 +888,17 @@ def maybe_daily():
         if g.tm_min % 10 > 1:
             return
     print("daily epaper trigger")
-    run(date_str=date_str, retries=1)
+    run(date_str=date_str, retries=2, wait=120)
 
 
 def main():
     date_str = sys.argv[1] if len(sys.argv) > 1 else None
     retries = int(os.environ.get("EPAPER_RETRIES", "1"))
     force = os.environ.get("EPAPER_FORCE") == "1"
-    sent, total, missing = run(date_str=date_str, retries=retries, force=force)
+    papers_env = os.environ.get("EPAPER_PAPERS", "").strip()
+    paper_ids = [p.strip() for p in papers_env.split(",") if p.strip()] or None
+    sent, total, missing = run(date_str=date_str, retries=retries,
+                               force=force, paper_ids=paper_ids)
     if missing:
         print("missing:", "; ".join(missing))
     if sent == -1:
