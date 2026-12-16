@@ -1,7 +1,12 @@
 name: daily epaper
 
-# No schedule: the 10-minute probe sends at 06:00 Asia/Dhaka.
-# This file is only the manual "send now" button (costs nothing when idle).
+# 06:00 Asia/Dhaka backup sender + manual "send now" button.
+# The probe (maybe_daily) is the primary 06:00 owner; this schedule is a
+# backup if the external pinger dies. Both workflows share the
+# probe-single concurrency lane and epaper_state.json dedup, so they
+# serialize and the second one sees "already sent" instead of duplicating.
+# PROBE_KEY + pycryptodome are REQUIRED here: without them the encrypted
+# subscriber store cannot be read (save() now refuses to wipe it).
 on:
   schedule:
     # Best effort 00:00 UTC = 06:00 Asia/Dhaka. GitHub cron can drift, so the
@@ -24,7 +29,7 @@ on:
         default: false
 
 concurrency:
-  group: epaper-single
+  group: probe-single  # shared lane with probe.yml: 06:00 senders serialize, never race
   cancel-in-progress: false
 
 permissions:
@@ -33,20 +38,23 @@ permissions:
 jobs:
   send:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -q reportlab pillow
+      - run: pip install -q reportlab pillow pycryptodome
       - name: Build and send PDF
         env:
           EPAPER_TOKEN: ${{ secrets.EPAPER_TOKEN }}
           EPAPER_CHAT: ${{ secrets.EPAPER_CHAT }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          PROBE_KEY: ${{ secrets.PROBE_KEY }}
+          EPAPER_ADMIN: ${{ secrets.EPAPER_ADMIN }}
           EPAPER_FORCE: ${{ inputs.force && '1' || '' }}
-          EPAPER_RETRIES: "4"
-          EPAPER_MIN_PAGES: "8"
+          EPAPER_RETRIES: "3"
           EPAPER_MAX_SEND: "15"
           EPAPER_SEND_GAP: "2.5"
           EPAPER_DRY: ${{ inputs.dry_run && '1' || '' }}
