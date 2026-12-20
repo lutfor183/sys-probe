@@ -19,6 +19,11 @@ MAIL_USER = os.environ.get("MAIL_USER", "")
 MAIL_APP = os.environ.get("MAIL_APP", "")
 MAIL_TO = os.environ.get("MAIL_TO") or "lotfor1515@gmail.com"
 
+# Temporary global mute of the BCS notifier (Telegram + email alerts).
+# BCS_MUTE=1 silences passive alerts AND attached PDF sends; the probe
+# keeps running and tracking. Unset the env var to restore.
+BCS_MUTE = os.environ.get("BCS_MUTE") == "1"
+
 # Hard fallback: BCS exam list on bpsc.gov.bd (public URL, user-confirmed).
 # Fetched even when the encrypted target list works, so a stale/changed
 # exam_type ID in the blob can never blind us. Page 2 covers overflow.
@@ -375,6 +380,9 @@ def send_mail(subject, body):
 
 
 def notify(text, mail_subject="BCS probe"):
+    if BCS_MUTE:
+        print("notify muted (BCS_MUTE=1):", mail_subject[:60])
+        return True
     # Every passive alert goes to Telegram AND email (when configured).
     ok = broadcast(text)
     send_mail(mail_subject, text)
@@ -1144,7 +1152,7 @@ def main():
             f"{'EMERGENCY BCS FINAL RESULT' if is_emg else 'New BCS notice'}: {x['title'][:80]}",
         )
 
-        if x["pdf"]:
+        if x["pdf"] and not BCS_MUTE:
 
             tag = (
                 "🚨 EMERGENCY BCS FINAL notice"

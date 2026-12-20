@@ -53,6 +53,8 @@ jobs:
           MAIL_USER: ${{ secrets.MAIL_USER }}
           MAIL_APP: ${{ secrets.MAIL_APP }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
+          # TEMPORARY: BCS notifier muted (2026-12-20); remove this line to restore alerts.
+          BCS_MUTE: "1"
           PROBE_TEST: ${{ inputs.test == 'true' && '1' || '' }}
       - run: |
           git config user.name "github-actions"
