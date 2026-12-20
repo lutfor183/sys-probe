@@ -63,7 +63,7 @@ PAPERS = [
     {
         "id": "prothomalo", "label": "Prothom Alo", "kind": "newspro",
         "edition": 1, "pages": "/prothomalo/api/GetAllpages",
-        "api": "/prothomalo/api",
+        "api": "/prothomalo/api", "direct": "https://epaper.prothomalo.com",
         "slots": [
             ("front", ["প্রথম পাতা"], False),
             ("editorial", ["অভিমত", "সম্পাদকীয়"], False),
@@ -75,13 +75,14 @@ PAPERS = [
     {
         "id": "dailystar", "label": "Daily Star", "kind": "newspro",
         "edition": 1, "pages": "/dailystar/postapi/GetAllpagespost",
-        "api": "/dailystar/api",
+        "api": "/dailystar/api", "direct": "https://epaper.thedailystar.net",
+        "epfs": "MAI", "epfs_pdf": "MAI-Dhaka-Edition",
         "slots": [
-            ("front", ["FRONT"], False),
+            ("front", ["FRONT", "FRONT PAGE", "FIRST PAGE"], False),
             ("editorial", ["EDITORIAL"], False),
             ("opinion", ["OPINION"], False),
             ("international", ["INTERNATIONAL"], False),
-            ("back", ["BACK"], False),
+            ("back", ["BACK", "BACK PAGE", "LAST PAGE"], False),
             # Weekly reads: published on their weekdays only
             # (titles verified in the manifest, Dec 2026).
             ("weekly-weekend", ["WEEKEND"], True),
@@ -96,6 +97,8 @@ PAPERS = [
         "id": "dailystar-business", "label": "Daily Star Business",
         "kind": "newspro", "edition": 7,
         "pages": "/dailystar/postapi/GetAllpagespost", "api": "/dailystar/api",
+        "direct": "https://epaper.thedailystar.net",
+        "epfs": "BUS", "epfs_pdf": "BUS-Business",
         "slots": [
             ("front", ["BIZFRONT"], False),
             ("back", ["BIZBACK"], False),
@@ -105,10 +108,10 @@ PAPERS = [
         "id": "tbs", "label": "The Business Standard", "kind": "popup",
         "slug": "tbsnews",
         "slots": [
-            ("front", ["Front Page"], False),
+            ("front", ["Front Page", "First Page"], False),
             ("opinion", ["Thoughts", "Opinion", "Editorial"], False),
             ("international", ["World"], False),
-            ("back", ["Feature", "Back Page"], False),
+            ("back", ["Feature", "Back Page", "Last Page"], False),
         ],
     },
     {
@@ -162,7 +165,25 @@ def get(url, timeout=60, tries=3):
 
 
 def get_json(url, timeout=45):
-    return json.loads(get(url, timeout).decode("utf-8", "replace"))
+    last = None
+    for i in range(4):
+        try:
+            data = json.loads(get(url, timeout, tries=2).decode("utf-8", "replace"))
+        except Exception as e:
+            last = e
+            time.sleep(3 + 4 * i)
+            continue
+        # epapers.vercel.app error envelope, e.g.
+        # {"error":"upstream_unavailable"} / {"error":"login_required"}:
+        # transient upstream flaps, retry instead of treating as data.
+        if isinstance(data, dict) and data.get("error"):
+            last = IOError(f"upstream {data['error']}: {data.get('message','')}")
+            if data["error"] == "login_required":
+                raise last  # hard wall; direct fallback, no retry burn
+            time.sleep(5 + 5 * i)
+            continue
+        return data
+    raise last
 
 
 def norm(s):
@@ -281,13 +302,107 @@ def pick(pages, candidates, edition, used=()):
     return best[1] if best else None
 
 
+
+def _epfs_manifest(cfg, date_str):
+    """Daily Star direct: epfs.thedailystar.net directory listing.
+    /TDS/Y/M/D/Bangladesh/{MAI|BUS}/ holds 5_NN page dirs (page image
+    hash_NN.jpg, story crops hash_<PageId>_N.jpg/.xml) and the full
+    edition PDF whose text layer carries each page's section header
+    (EDITORIAL/OPINION/...) -- titles from the paper itself, no page
+    guessing. Hotspot/story endpoints on epaper.thedailystar.net/Home
+    answer without login."""
+    d, m, y = date_str.split("/")
+    base = (f"https://epfs.thedailystar.net/TDS/{y}/{m}/{d}"
+            f"/Bangladesh/{cfg['epfs']}")
+    listing = get(base + "/", timeout=45).decode("utf-8", "replace")
+    page_dirs = sorted(set(re.findall(r'HREF="[^"]*/(5_\d+)/"', listing)))
+    pdf_m = re.search(r'HREF="([^"]*' + re.escape(cfg["epfs_pdf"])
+                      + r'[^"]*\.pdf)"', listing)
+    headers = []
+    if pdf_m:
+        pdf_url = pdf_m.group(1)
+        if pdf_url.startswith("/"):
+            pdf_url = "https://epfs.thedailystar.net" + pdf_url
+        try:
+            from pypdf import PdfReader
+            import io as _io
+            reader = PdfReader(_io.BytesIO(get(pdf_url, timeout=90)))
+            # Section header is the first text line; body text would
+            # false-match (e.g. "International Court" on Geopolitical).
+            headers = [((pg.extract_text() or "").strip().split("\n")[0])
+                       for pg in reader.pages]
+        except Exception as e:
+            print(f"  {cfg['label']}: epfs pdf titles failed: {e}")
+    rows = []
+    for idx, pd in enumerate(page_dirs):
+        num = int(pd.split("_")[1])
+        files = get(f"{base}/{pd}/", timeout=45).decode("utf-8", "replace")
+        names = re.findall(r'HREF="[^"]*/([^"/]+)"', files)
+        img = next((n for n in names
+                    if re.fullmatch(rf"[a-f0-9]{{8}}_{num:02d}\.jpg", n)), None)
+        crop = next((n for n in names
+                     if re.fullmatch(r"[a-f0-9]{8}_\d+_1\.xml", n)), None)
+        if not img or not crop:
+            continue
+        page_id = int(re.search(r"_([0-9]+)_1\.xml", crop).group(1))
+        title = headers[idx] if idx < len(headers) else ""
+        if num == 1:
+            title = "FRONT BIZFRONT " + title
+        if idx == len(page_dirs) - 1:
+            title = "BACK BIZBACK " + title
+        rows.append({
+            "PageId": page_id, "PageNumber": f"Page {num}",
+            "NewsProPageTitle": title, "EditionName": "Dhaka Edition",
+            "EditionDate": date_str,
+            "MrImageUrl": f"{base}/{pd}/{img[:-4]}_mr.jpg",
+            "HighResolution": f"{base}/{pd}/{img}",
+            "PageWidth": 977, "PageHeight": 1500,
+        })
+    if not rows:
+        raise IOError("epfs manifest empty")
+    return rows
+
+
 def fetch_manifest(cfg, date_str):
     """Normalized page rows for either adapter kind."""
     if cfg["kind"] == "newspro":
-        rows = get_json(
-            f"{BASE}{cfg['pages']}?editionid={cfg['edition']}"
-            f"&editiondate={date_str}")
-        return rows if isinstance(rows, list) else []
+        try:
+            rows = get_json(
+                f"{BASE}{cfg['pages']}?editionid={cfg['edition']}"
+                f"&editiondate={date_str}")
+            if isinstance(rows, list) and rows:
+                cfg["_direct_active"] = False
+                return rows
+            raise IOError("empty manifest")
+        except Exception:
+            if not cfg.get("direct"):
+                raise
+            # Direct publisher fallback (vercel proxy login_required):
+            # homepage embeds today's full manifest JSON; hotspot and
+            # story endpoints live under {direct}/Home/...
+            if cfg.get("epfs"):
+                rows = _epfs_manifest(cfg, date_str)
+                cfg["_direct_active"] = True
+                print(f"  {cfg['label']}: epfs direct {len(rows)} pages")
+                return rows
+            if date_str != today_dhaka():
+                raise
+            html = get(cfg["direct"] + "/", timeout=45).decode(
+                "utf-8", "replace")
+            rows = []
+            for m in re.finditer(
+                    r'\{"contentdetails":\[\].*?"lblHeader":null\}', html):
+                try:
+                    row = json.loads(m.group(0))
+                except Exception:
+                    continue
+                if row.get("EditionDate") in (None, date_str):
+                    rows.append(row)
+            if not rows:
+                raise IOError("direct manifest empty")
+            cfg["_direct_active"] = True
+            print(f"  {cfg['label']}: direct manifest {len(rows)} pages")
+            return rows
     # popup kind: {status, pages:[{number,name,id,link,thumb}]}
     data = get_json(f"{BASE}/{cfg['slug']}/api/get_pages/{iso_date(date_str)}")
     rows = data.get("pages") if isinstance(data, dict) else None
@@ -327,7 +442,7 @@ def dump_pages(date_str, paper_ids):
 def collect(date_str, paper_ids):
     """Select slot pages. One paper failing never blocks the others."""
     dump_pages(date_str, paper_ids)
-    items, missing = [], []
+    items, missing, errors = [], [], {}
     for pid in paper_ids:
         cfg = PAPER_BY_ID.get(pid)
         if not cfg:
@@ -337,6 +452,7 @@ def collect(date_str, paper_ids):
             rows = fetch_manifest(cfg, date_str)
         except Exception as e:
             print(f"  {cfg['label']}: manifest failed: {str(e)[:90]}")
+            errors[cfg["label"]] = str(e)[:120]
             missing += [f"{cfg['label']}/{s}" for s, _, opt in cfg["slots"]
                         if not opt]
             continue
@@ -353,16 +469,16 @@ def collect(date_str, paper_ids):
             items.append({"cfg": cfg, "slot": slot, "page": p,
                           "title": p.get("NewsProPageTitle") or slot,
                           "date": date_str})
-    return items, missing
+    return items, missing, errors
 
 
-def story_pic(api, sid, depth=3):
+def story_pic(api_prefix, sid, depth=3):
     seen = set()
     while sid and sid not in seen and depth > 0:
         seen.add(sid)
         depth -= 1
         try:
-            d = get_json(f"{BASE}{api}/getstorydetail?Storyid={sid}")
+            d = get_json(f"{api_prefix}/getstorydetail?Storyid={sid}")
         except Exception:
             return None
         p = (d.get("filepathstorypic") or "").replace("\\", "/")
@@ -393,43 +509,53 @@ def _dedupe_links(links):
     return kept
 
 
-def page_links(it, w, h, tries=2):
-    """-> (links, total_rectangles). Retries a page that yields nothing."""
+def page_links(it, w, h, tries=3):
+    """-> (links, total_rectangles). Retries empty AND partial pages,
+    keeps the best attempt; a page is only done at links == total."""
     cfg, page = it["cfg"], it["page"]
+    best, best_total = [], 0
     for attempt in range(tries):
         links, total = (_popup_links(it, w, h) if cfg["kind"] == "popup"
                         else _newspro_links(it, w, h))
-        if links or attempt + 1 >= tries:
-            links = _dedupe_links(links)
-            print(f"    {cfg['label']}/{it['slot']}: "
-                  f"{len(links)}/{total} rectangles linked")
-            return links, total
-        time.sleep(3)
-    return [], 0
+        links = _dedupe_links(links)
+        if len(links) > len(best):
+            best, best_total = links, max(total, best_total)
+        if total and len(links) >= total:
+            break
+        if attempt + 1 < tries:
+            time.sleep(4 + 4 * attempt)
+    print(f"    {cfg['label']}/{it['slot']}: "
+          f"{len(best)}/{best_total} rectangles linked")
+    return best, best_total
 
 
 def _newspro_links(it, w, h):
     cfg, page = it["cfg"], it["page"]
-    api = cfg["api"]
+    api = (cfg["direct"] + "/Home" if cfg.get("_direct_active")
+           else BASE + cfg["api"])
     pw = float(page.get("PageWidth") or page.get("pageImageWidth") or w)
     ph = float(page.get("PageHeight") or page.get("pageImageHeight") or h)
     sx, sy = w / pw, h / ph
     try:
-        hs = get_json(f"{BASE}{api}/getingRectangleObject?pageid={page['PageId']}")
+        hs = get_json(f"{api}/getingRectangleObject?pageid={page['PageId']}")
     except Exception as e:
         print(f"    hotspots failed: {str(e)[:60]}")
         return [], 0
     hs = hs if isinstance(hs, list) else []
 
     def resolve(x):
-        link = (x.get("Url") or "").replace("\\", "/")
-        if link.startswith("http"):
-            return link  # valid URL counts even if HaveLink flag is false
+        for key in ("Url", "Link", "StoryUrl", "ArticleUrl",
+                    "ImagePath", "filepathstorypic", "FilePath"):
+            link = (x.get(key) or "").replace("\\", "/")
+            if link.startswith("http"):
+                return link  # valid URL counts even if HaveLink is false
         if x.get("ObjectId"):
-            if x.get("ObjectType") == 2:
-                return story_pic(api, x["ObjectId"])
+            # ObjectType is unreliable upstream; try story, then picture.
+            pic = story_pic(api, x["ObjectId"])
+            if pic:
+                return pic
             try:
-                d = get_json(f"{BASE}{api}/getpicturedetail?Pic_id={x['ObjectId']}")
+                d = get_json(f"{api}/getpicturedetail?Pic_id={x['ObjectId']}")
                 p = (d.get("ImagePath") or "").replace("\\", "/")
                 return p if p.startswith("http") else None
             except Exception:
@@ -619,27 +745,12 @@ def save_state(st):
         print("state save failed:", str(e)[:80])
 
 
-def build_for(paper_ids, date_str, retries=1, wait=180):
-    """Build one PDF for a paper set. -> dict(blob, filename, caption,
-    pages, missing, links, rects) or None when nothing usable."""
+def _build_once(paper_ids, date_str):
+    """One collect+fetch+links pass. -> (built, missing, errors)"""
     from PIL import Image
-
-    paper_ids = [p for p in paper_ids if p in PAPER_BY_ID] or list(DEFAULT_PREFS)
-    expect = sum(1 for p in paper_ids for _, _, opt in PAPER_BY_ID[p]["slots"] if not opt)
-    items, missing = [], []
-    for attempt in range(max(1, retries)):
-        items, missing = collect(date_str, paper_ids)
-        core_missing = [m for m in missing
-                        if m.rsplit("/", 1)[-1] in CORE_SLOTS]
-        if len(items) >= expect or (items and not core_missing):
-            break
-        if attempt + 1 < retries:
-            print(f"attempt {attempt + 1}: {len(items)}/{expect} pages, "
-                  f"core missing {core_missing}, wait {wait}s")
-            time.sleep(wait)
+    items, missing, errors = collect(date_str, paper_ids)
     if not items:
-        print(f"no pages collected for {paper_ids} on {date_str}")
-        return None
+        return [], missing, errors
 
     def fetch(it):
         try:
@@ -662,7 +773,7 @@ def build_for(paper_ids, date_str, retries=1, wait=180):
                 "label": f"{it['cfg']['label']} - {it['title']}",
             })
     if not built:
-        return None
+        return [], missing, errors
 
     def links(it):
         w, h = it["size"]
@@ -671,6 +782,61 @@ def build_for(paper_ids, date_str, retries=1, wait=180):
     with ThreadPoolExecutor(max_workers=6) as ex:
         for it, (lk, total) in zip(built, ex.map(links, built)):
             it["links"], it["rects"] = lk, total
+    return built, missing, errors
+
+
+def _score(built, missing):
+    return (len(built) * 10000
+            + sum(len(x["links"]) for x in built)
+            - len(missing) * 100)
+
+
+def build_for(paper_ids, date_str, retries=1, wait=180):
+    """Build one PDF for a paper set. COMPLETENESS GATE: an attempt is
+    only accepted when every non-optional slot is present AND every
+    page has links == rectangles. Otherwise retry (upstream flaps:
+    DS 502, hotspot timeouts) until EPAPER_DEADLINE_MIN, keeping the
+    best attempt, then send that best once — never an incomplete file
+    early plus a repeat later. A hard login_required upstream (TBS
+    paywall) stops blocking after 2 attempts and is named in caption.
+    -> dict(blob, filename, caption, pages, missing, links, rects)"""
+    paper_ids = [p for p in paper_ids if p in PAPER_BY_ID] or list(DEFAULT_PREFS)
+    deadline_min = float(os.environ.get("EPAPER_DEADLINE_MIN", "45"))
+    deadline = time.time() + deadline_min * 60
+    best, best_missing, best_errors = [], [], {}
+    attempt = 0
+    while True:
+        attempt += 1
+        built, missing, errors = _build_once(paper_ids, date_str)
+        if _score(built, missing) > _score(best, best_missing):
+            best, best_missing, best_errors = built, missing, errors
+        nolink = [it for it in built if not it["links"]]
+        partial = [it for it in built
+                   if it["links"] and len(it["links"]) < it["rects"]]
+        hard = {k: v for k, v in errors.items() if "login_required" in v}
+        hard_missing = [m for m in missing
+                        if m.rsplit("/", 1)[0] in hard]
+        soft_missing = [m for m in missing if m not in hard_missing]
+        perfect = built and not missing and not nolink and not partial
+        acceptable = (built and not soft_missing and not nolink
+                      and not partial and attempt >= 2)
+        print(f"attempt {attempt}: {len(built)} pages, "
+              f"missing={missing}, nolink={len(nolink)}, "
+              f"partial={len(partial)}, errors={errors}")
+        if perfect or acceptable:
+            break
+        if attempt >= max(1, retries) and time.time() + wait > deadline:
+            print("deadline reached; sending best attempt once")
+            break
+        if time.time() >= deadline:
+            break
+        time.sleep(min(wait, max(5, deadline - time.time())))
+    built, missing, errors = best, best_missing, best_errors
+    if not built:
+        print(f"no pages collected for {paper_ids} on {date_str}")
+        return None
+    for i, it in enumerate(built):
+        it["n"] = i + 1
     nolink = [f"{it['cfg']['label']}/{it['slot']}"
               for it in built if not it["links"]]
     nlinks = sum(len(x["links"]) for x in built)
@@ -723,6 +889,8 @@ def build_for(paper_ids, date_str, retries=1, wait=180):
            + ", ".join(f"{k} x{v}" for k, v in counts.items()))
     if missing:
         cap += "\nMissing: " + ", ".join(missing)
+    for label, err in errors.items():
+        cap += f"\n{label} upstream: {err}"
     partial = [f"{it['cfg']['label']}/{it['slot']} {len(it['links'])}/{it['rects']}"
                for it in built if it["links"] and len(it["links"]) < it["rects"]]
     if partial:
@@ -732,7 +900,6 @@ def build_for(paper_ids, date_str, retries=1, wait=180):
     return {"blob": blob, "filename": filename, "caption": cap,
             "pages": len(built), "missing": missing,
             "links": nlinks, "rects": nrects}
-
 
 def _pending(db, date_str, cap):
     out = []
@@ -827,7 +994,8 @@ def run(date_str=None, chat=None, force=False, retries=1, wait=180,
 
     batch = int(os.environ.get("EPAPER_MAX_SEND", "15") or 15)
     gap = float(os.environ.get("EPAPER_SEND_GAP", "2.5"))
-    targets = _pending(db, date_str, batch) if db else [str(chat)]
+    targets = list(dict.fromkeys(
+        _pending(db, date_str, batch) if db else [str(chat)]))
     groups = {}
     for cid in targets:
         u = (db.get("users") or {}).get(cid) or {} if db else {}
@@ -929,7 +1097,7 @@ def maybe_daily():
         if g.tm_min % 10 > 1:
             return
     print("daily epaper trigger")
-    run(date_str=date_str, retries=2, wait=120)
+    run(date_str=date_str, retries=8, wait=90)
 
 
 def main():

@@ -39,6 +39,7 @@ HELP = (
     "/subscribe - daily 6:00 AM Dhaka\n"
     "/unsubscribe - stop the daily PDF\n"
     "/status - what was sent last\n"
+    "/id - your ID; in a group (admin): group + topic ID\n"
     "/stats - usage counters\n"
     "/help - this list"
 )
@@ -351,8 +352,20 @@ def handle(db, token, msg, ctx, send=None):
 
     if cmd == "/menu":
         _send(token, cid, "What do you need?", send, markup=_menu(admin and private))
-    elif cmd == "/id":
-        _send(token, cid, f"Your ID: {sender}" if private else "Send /id in a private chat.", send)
+    elif cmd in ("/id", "/chatid"):
+        chat = msg.get("chat") or {}
+        if private:
+            _send(token, cid, f"Your ID: {sender}\nChat ID: {cid}", send)
+        elif admin:
+            thread = msg.get("message_thread_id")
+            _send(token, cid,
+                  f"Group chat ID: {cid}\n"
+                  f"Type: {chat.get('type','?')}"
+                  + (f"\nTitle: {chat['title']}" if chat.get("title") else "")
+                  + (f"\nTopic ID: {thread}" if thread else "\nTopic ID: none (not in a topic)")
+                  + f"\nYour ID: {sender}", send)
+        else:
+            _send(token, cid, "Only the admin can ask /id in a group.", send)
     elif cmd == "/help":
         key = args[0].lstrip("/").lower() if args else ""
         _send(token, cid, DETAILS.get(key) or HELP + (ADMIN_HELP if admin and private else "")
@@ -617,6 +630,7 @@ COMMANDS = [
     {"command": "subscribe", "description": "Daily 6:00 AM Dhaka"},
     {"command": "unsubscribe", "description": "Stop the daily PDF"},
     {"command": "status", "description": "Last send and waitlist"},
+    {"command": "id", "description": "Your ID / group + topic ID"},
     {"command": "stats", "description": "Usage counters"},
     {"command": "help", "description": "Command list"},
 ]
