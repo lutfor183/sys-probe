@@ -30,8 +30,12 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
+import unicodedata
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -50,6 +54,8 @@ EPAPER_CHAT = os.environ.get("EPAPER_CHAT", "")
 
 BASE = "https://epapers.vercel.app"
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
+_PROXY_LOCKED = set()  # paper ids where BASE returned 401/login_required this run
+_SKIP_PROXY = os.environ.get("EPAPER_SKIP_PROXY") == "1"
 
 # Slot selection is TITLE-ONLY. Page numbers move when papers add/drop
 # pages (verified: DS Opinion p9 on 16/12, p7 on 15/12; PA International
@@ -125,14 +131,15 @@ PAPERS = [
             ("back", ["শেষ পাতা", "Back Page", "Back"], False),
         ],
     },
-    {   # UNVERIFIED feed: opt-in from the bot until a real run proves it.
+    {   # Direct fallback verified live 2026-12-20 (epaper.samakal.com).
         "id": "samakal", "label": "Samakal", "kind": "popup", "slug": "samakal",
+        "direct": "https://epaper.samakal.com",
         "slots": [
             ("front", ["প্রথম পাতা", "প্রথম পৃষ্ঠা", "Front Page", "First Page"], False),
-            ("editorial", ["সম্পাদকীয়", "Editorial"], False),
+            ("editorial", ["সম্পাদকীয়", "সম্পাদকীয় ও মন্তব্য", "Editorial"], False),
             ("opinion", ["মতামত", "মুক্তমঞ্চ", "Opinion"], False),
             ("international", ["আন্তর্জাতিক", "বিশ্ব", "International", "World"], False),
-            ("back", ["শেষ পাতা", "শেষ পৃষ্ঠা", "Back Page", "Last Page"], False),
+            ("back", ["শেষের পাতা", "শেষ পাতা", "শেষ পৃষ্ঠা", "Back Page", "Last Page"], False),
         ],
     },
 ]
@@ -151,6 +158,21 @@ def admin_ids():
     return ids
 
 
+def _http_err_msg(e):
+    try:
+        body = e.read().decode("utf-8", "replace")
+    except Exception:
+        body = ""
+    try:
+        d = json.loads(body)
+        if isinstance(d, dict) and d.get("error"):
+            return f"HTTP {e.code} {d['error']}: {d.get('message', '')}".strip(), body
+    except Exception:
+        pass
+    snippet = " ".join(body.split())[:120]
+    return f"HTTP Error {e.code}: {e.reason}" + (f" ({snippet})" if snippet else ""), body
+
+
 def get(url, timeout=60, tries=3):
     last = None
     for i in range(tries):
@@ -158,9 +180,16 @@ def get(url, timeout=60, tries=3):
             req = urllib.request.Request(url, headers=UA)
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.read()
+        except urllib.error.HTTPError as e:
+            if e.code in (400, 401, 403, 404, 410):
+                raise
+            last = e
+            if i + 1 < tries:
+                time.sleep(2 + 2 * i)
         except Exception as e:
             last = e
-            time.sleep(2 + 2 * i)
+            if i + 1 < tries:
+                time.sleep(2 + 2 * i)
     raise last
 
 
@@ -169,25 +198,38 @@ def get_json(url, timeout=45):
     for i in range(4):
         try:
             data = json.loads(get(url, timeout, tries=2).decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            msg, _ = _http_err_msg(e)
+            if e.code in (401, 403):
+                raise IOError(msg if "login_required" in msg else f"login_required ({msg})")
+            if e.code in (400, 404, 410):
+                raise IOError(msg)
+            last = IOError(msg)
+            if i + 1 < 4:
+                time.sleep(3 + 4 * i)
+            continue
         except Exception as e:
             last = e
-            time.sleep(3 + 4 * i)
+            if i + 1 < 4:
+                time.sleep(3 + 4 * i)
             continue
         # epapers.vercel.app error envelope, e.g.
         # {"error":"upstream_unavailable"} / {"error":"login_required"}:
         # transient upstream flaps, retry instead of treating as data.
         if isinstance(data, dict) and data.get("error"):
             last = IOError(f"upstream {data['error']}: {data.get('message','')}")
-            if data["error"] == "login_required":
+            if data["error"] in ("login_required", "unauthorized", "forbidden", "not_found"):
                 raise last  # hard wall; direct fallback, no retry burn
-            time.sleep(5 + 5 * i)
+            if i + 1 < 4:
+                time.sleep(5 + 5 * i)
             continue
         return data
     raise last
 
 
 def norm(s):
-    s = (s or "").upper().replace("–", "-").replace("—", "-")
+    s = unicodedata.normalize("NFC", s or "")
+    s = s.upper().replace("–", "-").replace("—", "-")
     return " ".join(s.split())
 
 
@@ -303,6 +345,38 @@ def pick(pages, candidates, edition, used=()):
 
 
 
+def _extract_pdf_headers(pdf_bytes, label):
+    """Extract first non-empty line per page via pypdf, else pdftotext."""
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        out = []
+        for pg in reader.pages:
+            lines = [ln.strip() for ln in (pg.extract_text() or "").splitlines() if ln.strip()]
+            out.append(lines[0] if lines else "")
+        if any(out):
+            return out
+    except Exception as e:
+        print(f"  {label}: epfs pypdf titles failed: {e}")
+    pt = shutil.which("pdftotext")
+    if pt:
+        try:
+            r = subprocess.run([pt, "-", "-"], input=pdf_bytes,
+                               capture_output=True, timeout=60)
+            if r.returncode == 0:
+                pages_txt = r.stdout.decode("utf-8", "replace").split("\f")
+                out = []
+                for txt in pages_txt:
+                    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+                    out.append(lines[0] if lines else "")
+                if any(out):
+                    print(f"  {label}: epfs pdftotext fallback extracted {len(out)} headers")
+                    return out
+        except Exception as e:
+            print(f"  {label}: epfs pdftotext fallback failed: {e}")
+    return []
+
+
 def _epfs_manifest(cfg, date_str):
     """Daily Star direct: epfs.thedailystar.net directory listing.
     /TDS/Y/M/D/Bangladesh/{MAI|BUS}/ holds 5_NN page dirs (page image
@@ -315,47 +389,49 @@ def _epfs_manifest(cfg, date_str):
     base = (f"https://epfs.thedailystar.net/TDS/{y}/{m}/{d}"
             f"/Bangladesh/{cfg['epfs']}")
     listing = get(base + "/", timeout=45).decode("utf-8", "replace")
-    page_dirs = sorted(set(re.findall(r'HREF="[^"]*/(5_\d+)/"', listing)))
+    page_dirs = sorted(set(re.findall(r'HREF="[^"]*/(5_\d+)/"', listing, re.I)),
+                       key=lambda s: int(s.split("_")[1]))
     pdf_m = re.search(r'HREF="([^"]*' + re.escape(cfg["epfs_pdf"])
-                      + r'[^"]*\.pdf)"', listing)
+                      + r'[^"]*\.pdf)"', listing, re.I)
     headers = []
     if pdf_m:
         pdf_url = pdf_m.group(1)
         if pdf_url.startswith("/"):
             pdf_url = "https://epfs.thedailystar.net" + pdf_url
         try:
-            from pypdf import PdfReader
-            import io as _io
-            reader = PdfReader(_io.BytesIO(get(pdf_url, timeout=90)))
-            # Section header is the first text line; body text would
-            # false-match (e.g. "International Court" on Geopolitical).
-            headers = [((pg.extract_text() or "").strip().split("\n")[0])
-                       for pg in reader.pages]
+            headers = _extract_pdf_headers(get(pdf_url, timeout=90), cfg["label"])
         except Exception as e:
-            print(f"  {cfg['label']}: epfs pdf titles failed: {e}")
+            print(f"  {cfg['label']}: epfs pdf download failed: {e}")
     rows = []
     for idx, pd in enumerate(page_dirs):
         num = int(pd.split("_")[1])
         files = get(f"{base}/{pd}/", timeout=45).decode("utf-8", "replace")
-        names = re.findall(r'HREF="[^"]*/([^"/]+)"', files)
+        names = re.findall(r'HREF="[^"]*/([^"/]+)"', files, re.I)
         img = next((n for n in names
-                    if re.fullmatch(rf"[a-f0-9]{{8}}_{num:02d}\.jpg", n)), None)
+                    if re.fullmatch(rf"[a-f0-9]+_{num:02d}\.jpg", n, re.I)), None)
+        img_mr = next((n for n in names
+                       if re.fullmatch(rf"[a-f0-9]+_{num:02d}_mr\.jpg", n, re.I)), None)
+        img_hr = next((n for n in names
+                       if re.fullmatch(rf"[a-f0-9]+_{num:02d}_hr\.jpg", n, re.I)), None)
         crop = next((n for n in names
-                     if re.fullmatch(r"[a-f0-9]{8}_\d+_1\.xml", n)), None)
-        if not img or not crop:
+                     if re.fullmatch(r"[a-f0-9]+_\d+_1\.xml", n, re.I)), None)
+        if not (img or img_hr or img_mr) or not crop:
             continue
         page_id = int(re.search(r"_([0-9]+)_1\.xml", crop).group(1))
         title = headers[idx] if idx < len(headers) else ""
         if num == 1:
-            title = "FRONT BIZFRONT " + title
+            title = ("FRONT BIZFRONT " + title).strip()
         if idx == len(page_dirs) - 1:
-            title = "BACK BIZBACK " + title
+            title = ("BACK BIZBACK " + title).strip()
+        hd_list = [f"{base}/{pd}/{n}" for n in (img, img_hr, img_mr) if n]
         rows.append({
-            "PageId": page_id, "PageNumber": f"Page {num}",
+            "PageId": page_id, "PageNo": num, "PageNumber": f"Page {num}",
+            "EditionID": cfg["edition"],
             "NewsProPageTitle": title, "EditionName": "Dhaka Edition",
             "EditionDate": date_str,
-            "MrImageUrl": f"{base}/{pd}/{img[:-4]}_mr.jpg",
-            "HighResolution": f"{base}/{pd}/{img}",
+            "MrImageUrl": f"{base}/{pd}/{img_mr}" if img_mr else hd_list[0],
+            "HighResolution": hd_list[0],
+            "_hd": hd_list,
             "PageWidth": 977, "PageHeight": 1500,
         })
     if not rows:
@@ -363,64 +439,140 @@ def _epfs_manifest(cfg, date_str):
     return rows
 
 
+def _norm_url(u):
+    """Collapse /../ segments and normalize backslashes in publisher URLs."""
+    u = (u or "").replace("\\/", "/").replace("\\", "/")
+    while "/../" in u:
+        u = re.sub(r"(https?://[^/]+)/\.\./", r"\1/", u)
+        if "/../" in u:
+            nu = re.sub(r"/[^/]+/\.\./", "/", u)
+            if nu == u:
+                break
+            u = nu
+    return u
+
+
+def _samakal_manifest(cfg, date_str):
+    """Direct fallback for epaper.samakal.com (public HTML + AJAX areas)."""
+    iso = iso_date(date_str)
+    base = cfg["direct"]
+    home = f"{base}/nogor-edition/{iso}/1"
+    html = get(home, timeout=45).decode("utf-8", "replace")
+    pat = re.escape(f"{base}/nogor-edition/{iso}/") + r"(\d+)"
+    seen = {}
+    for m in re.finditer(r'href="(' + pat + r')"[^>]*>\s*([^<]+?)\s*</a>', html, re.I):
+        url, num, title = m.group(1), int(m.group(2)), m.group(3).strip()
+        if not title or title in ("নগর", "নগর সংস্করণ"):
+            continue
+        if num not in seen:
+            seen[num] = (url, title)
+    if not seen:
+        raise IOError("samakal direct manifest empty")
+    rows = []
+    for num in sorted(seen):
+        url, title = seen[num]
+        rows.append({
+            "PageId": num, "PageNo": num, "EditionID": 1,
+            "NewsProPageTitle": title, "_page_url": url,
+            "_hd": [], "_direct_samakal": True,
+        })
+    cfg["_direct_active"] = True
+    print(f"  {cfg['label']}: direct manifest {len(rows)} pages")
+    return rows
+
+
+def _resolve_samakal_img(page):
+    url = page.get("_page_url")
+    if not url or page.get("_hd"):
+        return page.get("_hd") or []
+    html = get(url, timeout=45).decode("utf-8", "replace")
+    m = (re.search(r'<img[^>]*class="[^"]*mainPage[^"]*"[^>]*src="([^"]+)"', html)
+         or re.search(r'<img[^>]*src="([^"]+)"[^>]*class="[^"]*mainPage[^"]*"', html))
+    if not m:
+        m = re.search(r'(https?://epaper\.samakal\.com/[^"\']*uploads/epaper/[^"\']+/pages/[^"\']+\.(?:jpg|jpeg|png))', html, re.I)
+    if m:
+        img = _norm_url(m.group(1))
+        page["_hd"] = [img]
+        return [img]
+    return []
+
+
 def fetch_manifest(cfg, date_str):
     """Normalized page rows for either adapter kind."""
+    skip_proxy = _SKIP_PROXY or (cfg["id"] in _PROXY_LOCKED)
     if cfg["kind"] == "newspro":
-        try:
-            rows = get_json(
-                f"{BASE}{cfg['pages']}?editionid={cfg['edition']}"
-                f"&editiondate={date_str}")
-            if isinstance(rows, list) and rows:
-                cfg["_direct_active"] = False
-                return rows
-            raise IOError("empty manifest")
-        except Exception:
-            if not cfg.get("direct"):
-                raise
-            # Direct publisher fallback (vercel proxy login_required):
-            # homepage embeds today's full manifest JSON; hotspot and
-            # story endpoints live under {direct}/Home/...
-            if cfg.get("epfs"):
-                rows = _epfs_manifest(cfg, date_str)
-                cfg["_direct_active"] = True
-                print(f"  {cfg['label']}: epfs direct {len(rows)} pages")
-                return rows
-            if date_str != today_dhaka():
-                raise
-            html = get(cfg["direct"] + "/", timeout=45).decode(
-                "utf-8", "replace")
-            rows = []
-            for m in re.finditer(
-                    r'\{"contentdetails":\[\].*?"lblHeader":null\}', html):
-                try:
-                    row = json.loads(m.group(0))
-                except Exception:
-                    continue
-                if row.get("EditionDate") in (None, date_str):
-                    rows.append(row)
-            if not rows:
-                raise IOError("direct manifest empty")
+        if not skip_proxy:
+            try:
+                rows = get_json(
+                    f"{BASE}{cfg['pages']}?editionid={cfg['edition']}"
+                    f"&editiondate={date_str}")
+                if isinstance(rows, list) and rows:
+                    cfg["_direct_active"] = False
+                    return rows
+                raise IOError("empty manifest")
+            except Exception as e:
+                if "login_required" in str(e):
+                    _PROXY_LOCKED.add(cfg["id"])
+                if not cfg.get("direct"):
+                    raise
+        if not cfg.get("direct"):
+            raise IOError("login_required (no direct fallback)")
+        # Direct publisher fallback (vercel proxy login_required):
+        # homepage embeds today's full manifest JSON; hotspot and
+        # story endpoints live under {direct}/Home/...
+        if cfg.get("epfs"):
+            rows = _epfs_manifest(cfg, date_str)
             cfg["_direct_active"] = True
-            print(f"  {cfg['label']}: direct manifest {len(rows)} pages")
+            print(f"  {cfg['label']}: epfs direct {len(rows)} pages")
             return rows
+        if date_str != today_dhaka():
+            raise IOError("login_required on proxy; direct homepage only serves today")
+        html = get(cfg["direct"] + "/", timeout=45).decode(
+            "utf-8", "replace")
+        rows = []
+        for m in re.finditer(
+                r'\{"contentdetails":\[\].*?"lblHeader":null\}', html):
+            try:
+                row = json.loads(m.group(0))
+            except Exception:
+                continue
+            if row.get("EditionDate") in (None, date_str):
+                rows.append(row)
+        if not rows:
+            raise IOError("direct manifest empty")
+        cfg["_direct_active"] = True
+        print(f"  {cfg['label']}: direct manifest {len(rows)} pages")
+        return rows
     # popup kind: {status, pages:[{number,name,id,link,thumb}]}
-    data = get_json(f"{BASE}/{cfg['slug']}/api/get_pages/{iso_date(date_str)}")
-    rows = data.get("pages") if isinstance(data, dict) else None
-    if not rows:
-        raise IOError(f"empty manifest: {str(data)[:80]}")
-    out = []
-    for r in rows:
-        link = (r.get("link") or "").replace("\\/", "/")
-        # styles/page_mapper/public/... -> original full-res file
-        hd = re.sub(r"/styles/[^/]+/public/", "/", link).split("?")[0]
-        out.append({
-            "PageId": r.get("id"),
-            "PageNo": r.get("number"),
-            "NewsProPageTitle": r.get("name") or "",
-            "EditionID": 1,
-            "_hd": [u for u in (hd, link) if u.startswith("http")],
-        })
-    return out
+    if not skip_proxy:
+        try:
+            data = get_json(f"{BASE}/{cfg['slug']}/api/get_pages/{iso_date(date_str)}")
+            rows = data.get("pages") if isinstance(data, dict) else None
+            if not rows:
+                raise IOError(f"empty manifest: {str(data)[:80]}")
+            out = []
+            for r in rows:
+                link = (r.get("link") or "").replace("\\/", "/")
+                # styles/page_mapper/public/... -> original full-res file
+                hd = re.sub(r"/styles/[^/]+/public/", "/", link).split("?")[0]
+                out.append({
+                    "PageId": r.get("id"),
+                    "PageNo": r.get("number"),
+                    "NewsProPageTitle": r.get("name") or "",
+                    "EditionID": 1,
+                    "_hd": [u for u in (hd, link) if u.startswith("http")],
+                })
+            cfg["_direct_active"] = False
+            return out
+        except Exception as e:
+            if "login_required" in str(e):
+                _PROXY_LOCKED.add(cfg["id"])
+            if cfg["id"] == "samakal" and cfg.get("direct"):
+                return _samakal_manifest(cfg, date_str)
+            raise
+    if cfg["id"] == "samakal" and cfg.get("direct"):
+        return _samakal_manifest(cfg, date_str)
+    raise IOError("login_required (no direct fallback)")
 
 
 def dump_pages(date_str, paper_ids):
@@ -459,6 +611,11 @@ def collect(date_str, paper_ids):
         used = set()
         for slot, cands, optional in cfg["slots"]:
             p = pick(rows, cands, cfg.get("edition", 1), used)
+            if p and p.get("_direct_samakal") and not p.get("_hd"):
+                try:
+                    _resolve_samakal_img(p)
+                except Exception as e:
+                    print(f"  {cfg['label']}/{slot}: image lookup failed: {str(e)[:70]}")
             if not p or not hd_urls(cfg, p):
                 if not optional:
                     missing.append(f"{cfg['label']}/{slot}")
@@ -529,9 +686,19 @@ def page_links(it, w, h, tries=3):
     return best, best_total
 
 
+def _url_matches_date(url, date_str):
+    """Reject recycled picture IDs whose path clearly belongs to another date."""
+    m = re.search(r"[/\\](20\d{2})[/\\](\d{2})[/\\](\d{2})[/\\]", url or "")
+    if not m:
+        return True
+    d, mo, y = date_str.split("/")
+    return (m.group(1), m.group(2), m.group(3)) == (y, mo, d)
+
+
 def _newspro_links(it, w, h):
     cfg, page = it["cfg"], it["page"]
-    api = (cfg["direct"] + "/Home" if cfg.get("_direct_active")
+    use_direct = cfg.get("_direct_active") or _SKIP_PROXY or (cfg["id"] in _PROXY_LOCKED)
+    api = (cfg["direct"] + "/Home" if (use_direct and cfg.get("direct"))
            else BASE + cfg["api"])
     pw = float(page.get("PageWidth") or page.get("pageImageWidth") or w)
     ph = float(page.get("PageHeight") or page.get("pageImageHeight") or h)
@@ -539,25 +706,36 @@ def _newspro_links(it, w, h):
     try:
         hs = get_json(f"{api}/getingRectangleObject?pageid={page['PageId']}")
     except Exception as e:
-        print(f"    hotspots failed: {str(e)[:60]}")
-        return [], 0
+        if (not use_direct) and cfg.get("direct") and "login_required" in str(e):
+            _PROXY_LOCKED.add(cfg["id"])
+            cfg["_direct_active"] = True
+            api = cfg["direct"] + "/Home"
+            try:
+                hs = get_json(f"{api}/getingRectangleObject?pageid={page['PageId']}")
+            except Exception as e2:
+                print(f"    hotspots failed: {str(e2)[:60]}")
+                return [], 0
+        else:
+            print(f"    hotspots failed: {str(e)[:60]}")
+            return [], 0
     hs = hs if isinstance(hs, list) else []
 
     def resolve(x):
         for key in ("Url", "Link", "StoryUrl", "ArticleUrl",
                     "ImagePath", "filepathstorypic", "FilePath"):
             link = (x.get(key) or "").replace("\\", "/")
-            if link.startswith("http"):
+            if link.startswith("http") and _url_matches_date(link, it["date"]):
                 return link  # valid URL counts even if HaveLink is false
         if x.get("ObjectId"):
             # ObjectType is unreliable upstream; try story, then picture.
             pic = story_pic(api, x["ObjectId"])
-            if pic:
+            if pic and _url_matches_date(pic, it["date"]):
                 return pic
             try:
                 d = get_json(f"{api}/getpicturedetail?Pic_id={x['ObjectId']}")
                 p = (d.get("ImagePath") or "").replace("\\", "/")
-                return p if p.startswith("http") else None
+                if p.startswith("http") and _url_matches_date(p, it["date"]):
+                    return p
             except Exception:
                 return None
         return None
@@ -582,8 +760,41 @@ def _newspro_links(it, w, h):
     return out, len(hs)
 
 
+def _samakal_links(it, w, h):
+    cfg, page = it["cfg"], it["page"]
+    iso = iso_date(it["date"])
+    url = f"{cfg['direct']}/ajax-get-page-areas/{iso}/nogor-edition/{page['PageNo']}/{int(w)}/{int(h)}"
+    try:
+        rows = get_json(url)
+    except Exception as e:
+        print(f"    samakal hotspots failed: {str(e)[:60]}")
+        return [], 0
+    if not isinstance(rows, list):
+        return [], 0
+    out = []
+    for x in rows:
+        if not isinstance(x, dict):
+            continue
+        # Prefer detailUrl when article continues on another page, else crop image.
+        link = (_norm_url(x.get("detailUrl")) if x.get("relatedImage")
+                else _norm_url(x.get("processedImage") or x.get("detailUrl")))
+        if not link.startswith("http"):
+            continue
+        try:
+            x0, y0, x1, y1 = [float(v) for v in (x.get("processedCoords") or "").split(",")[:4]]
+        except Exception:
+            continue
+        x0, x1 = max(0.0, min(x0, x1)), min(w, max(x0, x1))
+        y0, y1 = max(0.0, min(y0, y1)), min(h, max(y0, y1))
+        if x1 - x0 >= 10 and y1 - y0 >= 10:
+            out.append((x0, y0, x1, y1, link))
+    return out, len(rows)
+
+
 def _popup_links(it, w, h):
     cfg, page = it["cfg"], it["page"]
+    if page.get("_direct_samakal"):
+        return _samakal_links(it, w, h)
     url = (f"{BASE}/{cfg['slug']}/api/popup_list/"
            f"{iso_date(it['date'])}/{page['PageId']}")
     try:
@@ -624,6 +835,7 @@ def _popup_links(it, w, h):
 LADDER = [
     (1600, 85), (1500, 84), (1400, 84), (1350, 83), (1300, 82),
     (1250, 82), (1200, 83), (1100, 85), (1000, 86), (950, 86), (900, 88),
+    (800, 75), (700, 70),
 ]
 
 
