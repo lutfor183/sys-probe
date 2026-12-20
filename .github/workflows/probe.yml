@@ -16,16 +16,17 @@ permissions:
 concurrency:
   group: probe-single
   cancel-in-progress: false
+  queue: max
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -q pycryptodome reportlab pillow
+      - run: pip install -q pycryptodome reportlab pillow pypdf
       # 6 passes ~45-60s apart per run (fetches are parallel inside probe.py).
       # Covers the full 5-min schedule window, so worst-case gap stays ~5 min
       # instead of ~10. GitHub schedule minimum is 5 min + queue — cron alone
@@ -47,6 +48,7 @@ jobs:
           EPAPER_CHAT: ${{ secrets.EPAPER_CHAT }}
           EPAPER_MIN_PAGES: "8"
           EPAPER_MAX_SEND: "15"
+          EPAPER_DEADLINE_MIN: "45"
           EPAPER_SEND_GAP: "2.5"
           MAIL_USER: ${{ secrets.MAIL_USER }}
           MAIL_APP: ${{ secrets.MAIL_APP }}
@@ -55,9 +57,17 @@ jobs:
       - run: |
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
-          git add -f sys-probe/state.json sys-probe/epaper_state.json 2>/dev/null || true
-          if [ -n "${{ secrets.PROBE_KEY }}" ]; then git add -f sys-probe/epaper_users.enc.json 2>/dev/null || true; fi
-          git diff --cached --quiet || git commit -m "probe state update"
-          git fetch origin
-          git rebase origin/main || (git rebase --abort; git reset --hard origin/main)
-          git push
+          mkdir -p /tmp/epstate
+          for f in state.json epaper_state.json epaper_users.enc.json; do cp -f sys-probe/$f /tmp/epstate/ 2>/dev/null || true; done
+          for i in 1 2 3; do
+            git fetch origin
+            git reset --hard origin/main
+            for f in state.json epaper_state.json; do cp -f /tmp/epstate/$f sys-probe/ 2>/dev/null || true; done
+            if [ -n "${{ secrets.PROBE_KEY }}" ]; then cp -f /tmp/epstate/epaper_users.enc.json sys-probe/ 2>/dev/null || true; fi
+            git add -f sys-probe/state.json sys-probe/epaper_state.json 2>/dev/null || true
+            if [ -n "${{ secrets.PROBE_KEY }}" ]; then git add -f sys-probe/epaper_users.enc.json 2>/dev/null || true; fi
+            git diff --cached --quiet && break
+            git commit -m "probe state update"
+            git push && break
+            sleep 5
+          done

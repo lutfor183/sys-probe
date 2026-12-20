@@ -31,6 +31,7 @@ on:
 concurrency:
   group: probe-single  # shared lane with probe.yml: 06:00 senders serialize, never race
   cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: write
@@ -38,13 +39,13 @@ permissions:
 jobs:
   send:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -q reportlab pillow pycryptodome
+      - run: pip install -q reportlab pillow pycryptodome pypdf
       - name: Build and send PDF
         env:
           EPAPER_TOKEN: ${{ secrets.EPAPER_TOKEN }}
@@ -54,7 +55,8 @@ jobs:
           PROBE_KEY: ${{ secrets.PROBE_KEY }}
           EPAPER_ADMIN: ${{ secrets.EPAPER_ADMIN }}
           EPAPER_FORCE: ${{ inputs.force && '1' || '' }}
-          EPAPER_RETRIES: "3"
+          EPAPER_RETRIES: "8"
+          EPAPER_DEADLINE_MIN: "45"
           EPAPER_MAX_SEND: "15"
           EPAPER_SEND_GAP: "2.5"
           EPAPER_DRY: ${{ inputs.dry_run && '1' || '' }}
@@ -64,9 +66,21 @@ jobs:
         run: |
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
-          git add -f sys-probe/epaper_state.json 2>/dev/null || true
-          if [ -n "${{ secrets.PROBE_KEY }}" ]; then git add -f sys-probe/epaper_users.enc.json 2>/dev/null || true; fi
-          git diff --cached --quiet || git commit -m "epaper state update"
-          git fetch origin
-          git rebase origin/main || (git rebase --abort; git reset --hard origin/main)
-          git push
+          # Preserve THIS run's state files across the fetch/reset:
+          # the old rebase-or-reset-hard lost sent-state on conflict,
+          # so the other sender re-sent the same file (duplicate).
+          mkdir -p /tmp/epstate
+          cp -f sys-probe/epaper_state.json /tmp/epstate/ 2>/dev/null || true
+          cp -f sys-probe/epaper_users.enc.json /tmp/epstate/ 2>/dev/null || true
+          for i in 1 2 3; do
+            git fetch origin
+            git reset --hard origin/main
+            cp -f /tmp/epstate/epaper_state.json sys-probe/ 2>/dev/null || true
+            if [ -n "${{ secrets.PROBE_KEY }}" ]; then cp -f /tmp/epstate/epaper_users.enc.json sys-probe/ 2>/dev/null || true; fi
+            git add -f sys-probe/epaper_state.json 2>/dev/null || true
+            if [ -n "${{ secrets.PROBE_KEY }}" ]; then git add -f sys-probe/epaper_users.enc.json 2>/dev/null || true; fi
+            git diff --cached --quiet && break
+            git commit -m "epaper state update"
+            git push && break
+            sleep 5
+          done
