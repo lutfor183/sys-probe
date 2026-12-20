@@ -825,6 +825,15 @@ def build_for(paper_ids, date_str, retries=1, wait=180):
               f"partial={len(partial)}, errors={errors}")
         if perfect or acceptable:
             break
+        # Section simply not published today (manifest fine, links
+        # complete, only slot titles absent): a few retries for late
+        # publishing, then send named-missing instead of holding the
+        # full deadline (e.g. DS Sunday has no International page).
+        soft_errors = {k: v for k, v in errors.items() if k not in hard}
+        if (built and soft_missing and not nolink and not partial
+                and not soft_errors and attempt >= 3):
+            print("only unpublished sections missing; sending best once")
+            break
         if attempt >= max(1, retries) and time.time() + wait > deadline:
             print("deadline reached; sending best attempt once")
             break
