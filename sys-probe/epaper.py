@@ -1115,7 +1115,12 @@ def build_for(paper_ids, date_str, retries=1, wait=180):
               if not it["links"] and not it["cfg"].get("nolinks_ok")]
         partial = [it for it in built
                    if it["links"] and len(it["links"]) < it["rects"]]
-        hard = {k: v for k, v in errors.items() if "login_required" in v}
+        # Hard walls (auth/WAF/geo blocks) must never burn the deadline;
+        # bare codes count: the proxies and direct sites speak 401/403/429.
+        _hard_markers = ("login_required", "unauthorized", "forbidden",
+                         "not_found", "Too Many Requests", "403", "401", "429")
+        hard = {k: v for k, v in errors.items()
+                if any(m in v for m in _hard_markers)}
         hard_missing = [m for m in missing
                         if m.rsplit("/", 1)[0] in hard]
         soft_missing = [m for m in missing if m not in hard_missing]
