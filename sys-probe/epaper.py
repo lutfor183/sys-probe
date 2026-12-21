@@ -1092,7 +1092,7 @@ def _score(built, missing):
             - len(missing) * 100)
 
 
-def build_for(paper_ids, date_str, retries=1, wait=180):
+def build_for(paper_ids, date_str, retries=1, wait=180, deadline_min=None):
     """Build one PDF for a paper set. COMPLETENESS GATE: an attempt is
     only accepted when every non-optional slot is present AND every
     page has links == rectangles. Otherwise retry (upstream flaps:
@@ -1100,9 +1100,12 @@ def build_for(paper_ids, date_str, retries=1, wait=180):
     best attempt, then send that best once — never an incomplete file
     early plus a repeat later. A hard login_required upstream (TBS
     paywall) stops blocking after 2 attempts and is named in caption.
+    deadline_min overrides the env for interactive builds (bot /epaper
+    must feel immediate, not wait out the broadcast's 45 min).
     -> dict(blob, filename, caption, pages, missing, links, rects)"""
     paper_ids = [p for p in paper_ids if p in PAPER_BY_ID] or list(DEFAULT_PREFS)
-    deadline_min = float(os.environ.get("EPAPER_DEADLINE_MIN", "45"))
+    deadline_min = deadline_min if deadline_min is not None else float(
+        os.environ.get("EPAPER_DEADLINE_MIN", "45"))
     deadline = time.time() + deadline_min * 60
     best, best_missing, best_errors = [], [], {}
     attempt = 0
@@ -1270,7 +1273,10 @@ def run(date_str=None, chat=None, force=False, retries=1, wait=180,
     if explicit:
         token = token or EPAPER_TOKEN or TG_TOKEN
         built = build_for(paper_ids or DEFAULT_PREFS, date_str,
-                          retries=retries, wait=wait)
+                          retries=retries, wait=wait,
+                          deadline_min=float(
+                              os.environ.get("EPAPER_EXPLICIT_DEADLINE_MIN",
+                                             "12")))
         if not built:
             return 0, 0, ["no pages"]
         try:
