@@ -504,7 +504,7 @@ def _ewmg_manifest(cfg, date_str):
     asset.{host}/public/paper/{Y}/{M}/{D}/[{thumb}/]{hash}-{n}.jpg."""
     iso = iso_date(date_str)
     base = cfg["direct"]
-    html = get(f"{base}/epaper/{iso}", timeout=45).decode("utf-8", "replace")
+    html = get(f"{base}/epaper/{iso}", timeout=30).decode("utf-8", "replace")
     pat = re.escape(f"{base}/epaper/{iso}/") + r"(\d+)"
     seen = {}
     for m in re.finditer(r'<a[^>]*href="(' + pat + r')"[^>]*>(.*?)</a>', html, re.I):
@@ -536,7 +536,7 @@ def _resolve_ewmg_img(page, cfg):
     url = page.get("_page_url")
     if not url or page.get("_hd"):
         return page.get("_hd") or []
-    html = get(url, timeout=45).decode("utf-8", "replace")
+    html = get(url, timeout=30).decode("utf-8", "replace")
     host = re.sub(r"^https?://", "", cfg["direct"]).split("/")[0]
     m = (re.search(r'<meta[^>]*property="og:image"[^>]*content="([^"]+)"', html, re.I)
          or re.search(r'<meta[^>]*content="([^"]+)"[^>]*property="og:image"', html, re.I))
@@ -573,7 +573,12 @@ def _resolve_samakal_img(page):
 def fetch_manifest(cfg, date_str):
     """Normalized page rows for either adapter kind."""
     if cfg["kind"] == "ewmg":
-        return _ewmg_manifest(cfg, date_str)
+        try:
+            return _ewmg_manifest(cfg, date_str)
+        except Exception as e:
+            # Hard wall like login_required: a WAF-blocked or absent
+            # feed must never burn the 45-min completeness deadline.
+            raise IOError(f"login_required (Daily Tribune: {str(e)[:80]})")
     skip_proxy = _SKIP_PROXY or (cfg["id"] in _PROXY_LOCKED)
     if cfg["kind"] == "newspro":
         if not skip_proxy:
