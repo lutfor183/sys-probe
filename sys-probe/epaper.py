@@ -131,6 +131,23 @@ PAPERS = [
             ("back", ["শেষ পাতা", "Back Page", "Back"], False),
         ],
     },
+
+    {   # East West Media epaper platform (same code as Kaler Kantho's).
+        # Best effort: scans at asset.daily-tribune.com/public/paper/...
+        # No hotspot API known yet - pages carry no article links until
+        # the viewer endpoint is found. Any failure = soft miss, never
+        # blocks the other papers or delays delivery.
+        "id": "dailytribune", "label": "The Daily Tribune",
+        "kind": "ewmg", "direct": "https://www.daily-tribune.com",
+        "nolinks_ok": True,
+        "slots": [
+            ("front", ["Front Page", "Front", "First Page"], False),
+            ("editorial", ["Editorial"], False),
+            ("opinion", ["Opinion"], False),
+            ("business", ["Business"], True),
+            ("back", ["Back Page", "Last Page"], False),
+        ],
+    },
     {   # Direct fallback verified live 2026-12-20 (epaper.samakal.com).
         "id": "samakal", "label": "Samakal", "kind": "popup", "slug": "samakal",
         "direct": "https://epaper.samakal.com",
@@ -481,6 +498,62 @@ def _samakal_manifest(cfg, date_str):
     return rows
 
 
+def _ewmg_manifest(cfg, date_str):
+    """East West Media platform pages: {direct}/epaper/{YYYY-MM-DD}/{n}.
+    Anchor text (when present) is the page/section title; scans live at
+    asset.{host}/public/paper/{Y}/{M}/{D}/[{thumb}/]{hash}-{n}.jpg."""
+    iso = iso_date(date_str)
+    base = cfg["direct"]
+    html = get(f"{base}/epaper/{iso}", timeout=45).decode("utf-8", "replace")
+    pat = re.escape(f"{base}/epaper/{iso}/") + r"(\d+)"
+    seen = {}
+    for m in re.finditer(r'<a[^>]*href="(' + pat + r')"[^>]*>(.*?)</a>', html, re.I):
+        url, n = m.group(1), int(m.group(2))
+        title = re.sub(r"<[^>]+>", "", m.group(3) or "")
+        title = " ".join(title.split())
+        seen.setdefault(n, (url, title))
+    for m in re.finditer(r'href="(' + pat + r')"', html, re.I):
+        n = int(m.group(2))
+        seen.setdefault(n, (m.group(1), ""))
+    if not seen:
+        raise IOError("ewmg manifest empty")
+    rows = []
+    for n in sorted(seen):
+        url, title = seen[n]
+        rows.append({
+            "PageId": n, "PageNo": n, "EditionID": 1,
+            "NewsProPageTitle": title or f"Page {n}",
+            "_page_url": url, "_hd": [], "_ewmg": True,
+        })
+    cfg["_direct_active"] = True
+    print(f"  {cfg['label']}: ewmg manifest {len(rows)} pages")
+    return rows
+
+
+def _resolve_ewmg_img(page, cfg):
+    """Full-res scan: og:image first, then asset.{host}/public/paper/...
+    (prefer non-thumb), backslash/dotdot normalized."""
+    url = page.get("_page_url")
+    if not url or page.get("_hd"):
+        return page.get("_hd") or []
+    html = get(url, timeout=45).decode("utf-8", "replace")
+    host = re.sub(r"^https?://", "", cfg["direct"]).split("/")[0]
+    m = (re.search(r'<meta[^>]*property="og:image"[^>]*content="([^"]+)"', html, re.I)
+         or re.search(r'<meta[^>]*content="([^"]+)"[^>]*property="og:image"', html, re.I))
+    cands = [m.group(1)] if m else []
+    for um in re.finditer(
+            r'(https?://asset\.[^"\'\s]+/public/paper/[^"\'\s]+\.(?:jpg|jpeg|png))',
+            html, re.I):
+        u = um.group(1)
+        (cands.insert(0, u) if "/thumb/" not in u else cands.append(u))
+    for u in dict.fromkeys(cands):
+        u = _norm_url(u or "").split("?")[0]
+        if u.startswith("http"):
+            page["_hd"] = [u]
+            return [u]
+    return []
+
+
 def _resolve_samakal_img(page):
     url = page.get("_page_url")
     if not url or page.get("_hd"):
@@ -499,6 +572,8 @@ def _resolve_samakal_img(page):
 
 def fetch_manifest(cfg, date_str):
     """Normalized page rows for either adapter kind."""
+    if cfg["kind"] == "ewmg":
+        return _ewmg_manifest(cfg, date_str)
     skip_proxy = _SKIP_PROXY or (cfg["id"] in _PROXY_LOCKED)
     if cfg["kind"] == "newspro":
         if not skip_proxy:
@@ -611,9 +686,12 @@ def collect(date_str, paper_ids):
         used = set()
         for slot, cands, optional in cfg["slots"]:
             p = pick(rows, cands, cfg.get("edition", 1), used)
-            if p and p.get("_direct_samakal") and not p.get("_hd"):
+            if p and not p.get("_hd") and p.get("_page_url"):
                 try:
-                    _resolve_samakal_img(p)
+                    if p.get("_ewmg"):
+                        _resolve_ewmg_img(p, cfg)
+                    elif p.get("_direct_samakal"):
+                        _resolve_samakal_img(p)
                 except Exception as e:
                     print(f"  {cfg['label']}/{slot}: image lookup failed: {str(e)[:70]}")
             if not p or not hd_urls(cfg, p):
@@ -672,8 +750,9 @@ def page_links(it, w, h, tries=3):
     cfg, page = it["cfg"], it["page"]
     best, best_total = [], 0
     for attempt in range(tries):
-        links, total = (_popup_links(it, w, h) if cfg["kind"] == "popup"
-                        else _newspro_links(it, w, h))
+        links, total = (_ewmg_links(it, w, h) if cfg["kind"] == "ewmg"
+                        else (_popup_links(it, w, h) if cfg["kind"] == "popup"
+                              else _newspro_links(it, w, h)))
         links = _dedupe_links(links)
         if len(links) > len(best):
             best, best_total = links, max(total, best_total)
@@ -758,6 +837,11 @@ def _newspro_links(it, w, h):
         if x1 - x0 >= 10 and y1 - y0 >= 10:
             out.append((x0, y0, x1, y1, url))
     return out, len(hs)
+
+
+def _ewmg_links(it, w, h):
+    """East West Media viewer API not located yet; pages carry no links."""
+    return [], 0
 
 
 def _samakal_links(it, w, h):
@@ -1022,7 +1106,8 @@ def build_for(paper_ids, date_str, retries=1, wait=180):
         built, missing, errors = _build_once(paper_ids, date_str)
         if _score(built, missing) > _score(best, best_missing):
             best, best_missing, best_errors = built, missing, errors
-        nolink = [it for it in built if not it["links"]]
+        nolink = [it for it in built
+              if not it["links"] and not it["cfg"].get("nolinks_ok")]
         partial = [it for it in built
                    if it["links"] and len(it["links"]) < it["rects"]]
         hard = {k: v for k, v in errors.items() if "login_required" in v}
